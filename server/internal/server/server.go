@@ -5,7 +5,10 @@
 // Everything is plain net/http and database/sql so that it deploys as one
 // static binary with one SQLite file beside it:
 //
-//	togo-server -addr :8080 -db /var/lib/togo/togo.db
+//	togo-server -config /etc/togo/togo.yaml
+//
+// With no config file, the same settings still come from flags and the
+// environment.
 package server
 
 import (
@@ -17,8 +20,8 @@ import (
 	"strings"
 	"time"
 
-	"togo/server/internal/auth"
 	"togo/server/internal/asr"
+	"togo/server/internal/auth"
 	"togo/server/store"
 	"togo/shared"
 )

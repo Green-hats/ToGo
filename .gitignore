@@ -14,3 +14,8 @@ bin/
 
 # Development scratch
 /.ref/
+
+# Local cloud config. Copy server/togo.example.yaml; keys stay out of git.
+/togo.yaml
+/server/togo.yaml
+/server/config.yaml
