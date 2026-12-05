@@ -39,6 +39,7 @@ export interface Draft {
   priority: Priority;
   dueAt?: string;
   remindAt?: string;
+  remindRepeat?: string;
   tags?: string[];
   list?: string;
   confidence?: number;
@@ -107,6 +108,8 @@ export interface Settings {
   reminderMinutes: number;
   /** Locale is the language the app speaks to the AI, such as "zh-Hans". */
   locale?: string;
+  /** TimeZone is the IANA zone the page reports, such as "Asia/Shanghai". */
+  timeZone?: string;
 }
 
 export type Status = string;
@@ -136,6 +139,7 @@ export interface TaskInput {
   priority?: number;
   dueAt?: string;
   remindAt?: string;
+  remindRepeat?: string;
   tags?: string[];
   list?: string;
   source?: string;
@@ -158,6 +162,7 @@ export interface TaskView {
   priority: number;
   dueAt?: string;
   remindAt?: string;
+  remindRepeat?: string;
   tags?: string[];
   list?: string;
   doneAt?: string;
@@ -240,6 +245,8 @@ export const Store = {
    * the checkboxes call.
    */
   setStatus: bind<[string, string], TaskView>("Store.SetStatus", (id: string, status: string) => [id, status]),
+  /** SetTimeZone records the zone the page resolved. */
+  setTimeZone: bind<[string], void>("Store.SetTimeZone", (tz: string) => [tz]),
   /** SignedIn reports whether the device holds a token for the configured cloud. */
   signedIn: bind<[], boolean>("Store.SignedIn", () => []),
   /** Tags returns the tags in use. */
@@ -265,6 +272,12 @@ export const Cloud = {
   state: bind<[], AuthState>("Cloud.State", () => []),
   /** Sync pushes and pulls now, and returns the state afterwards. */
   sync: bind<[], AuthState>("Cloud.Sync", () => []),
+  /** TelegramConnect asks the cloud for a one-time Telegram deep link. */
+  telegramConnect: bind<[], TelegramStatus>("Cloud.TelegramConnect", () => []),
+  /** TelegramDisconnect forgets the linked chat. */
+  telegramDisconnect: bind<[], void>("Cloud.TelegramDisconnect", () => []),
+  /** TelegramStatus reports whether the account is linked to a chat. */
+  telegramStatus: bind<[], TelegramStatus>("Cloud.TelegramStatus", () => []),
   /** TestServer asks the configured cloud whether it is up and what it can do. */
   testServer: bind<[string], Health>("Cloud.TestServer", (baseURL: string) => [baseURL]),
 } as const;
@@ -295,6 +308,23 @@ export const Voice = {
 
 // ---- Events ----
 
+/** TelegramStatus is the link between an account and a Telegram chat. */
+export interface TelegramStatus {
+  linked: boolean;
+  bot?: string;
+  url?: string;
+  code?: string;
+  expiresAt?: string;
+  chat?: string;
+}
+
+/** ReminderNotice is a reminder the page shows when the system API is absent. */
+export interface ReminderNotice {
+  title: string;
+  body: string;
+  taskId: string;
+}
+
 /** Events sent by the Go side. Subscribe with `events.name.on(listener)`. */
 export const events = {
   /** FocusComposer asks the page to put the cursor in the new-task field. */
@@ -308,4 +338,6 @@ export const events = {
   tasksChanged: event<number>("tasks-changed"),
   /** SyncState carries the engine's state to the page. */
   syncState: event<SyncStatus>("sync-state"),
+  /** ReminderDue is the web-notification fallback for a due reminder. */
+  reminderDue: event<ReminderNotice>("reminder-due"),
 } as const;

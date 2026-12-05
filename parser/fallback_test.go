@@ -62,6 +62,69 @@ func TestFallbackParsesChinese(t *testing.T) {
 	}
 }
 
+func TestFallbackParsesReminders(t *testing.T) {
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Skip("no tz database")
+	}
+	now := time.Date(2026, 3, 4, 9, 0, 0, 0, loc) // Wednesday
+	f := &Fallback{Now: func() time.Time { return now }, Location: loc}
+
+	cases := []struct {
+		text   string
+		title  string
+		due    string
+		remind string
+		repeat string
+	}{
+		{
+			text: "明天下午3点提醒我交作业", title: "交作业",
+			due: "2026-03-05T15:00:00+08:00", remind: "2026-03-05T15:00:00+08:00",
+		},
+		{
+			text: "明天下午3点交作业，提前半小时提醒我", title: "交作业",
+			due: "2026-03-05T15:00:00+08:00", remind: "2026-03-05T14:30:00+08:00",
+		},
+		{
+			text: "remind me at 9am", title: "Reminder",
+			due: "2026-03-04T09:00:00+08:00", remind: "2026-03-04T09:00:00+08:00",
+		},
+		{
+			text: "每天早上9点提醒我喝水", title: "喝水",
+			due: "2026-03-04T09:00:00+08:00", remind: "2026-03-04T09:00:00+08:00",
+			repeat: shared.RepeatDaily,
+		},
+		{
+			text: "每周五提醒我写周报", title: "写周报",
+			due: "2026-03-06T09:00:00+08:00", remind: "2026-03-06T09:00:00+08:00",
+			repeat: shared.RepeatWeekly,
+		},
+		{
+			text: "明天交作业，今天下午3点提醒我", title: "交作业",
+			due: "2026-03-05T23:59:00+08:00", remind: "2026-03-04T15:00:00+08:00",
+		},
+	}
+	for _, c := range cases {
+		result, err := f.Analyze(context.Background(), shared.AnalyzeRequest{Text: c.text, Now: now, TZ: "Asia/Shanghai"})
+		if err != nil {
+			t.Fatalf("%q: %v", c.text, err)
+		}
+		d := result.Drafts[0]
+		if d.Title != c.title {
+			t.Errorf("%q: title = %q, want %q", c.text, d.Title, c.title)
+		}
+		if got := d.DueAt.In(loc).Format(time.RFC3339); got != c.due {
+			t.Errorf("%q: due = %s, want %s", c.text, got, c.due)
+		}
+		if got := d.RemindAt.In(loc).Format(time.RFC3339); got != c.remind {
+			t.Errorf("%q: remind = %s, want %s", c.text, got, c.remind)
+		}
+		if d.RemindRepeat != c.repeat {
+			t.Errorf("%q: repeat = %q, want %q", c.text, d.RemindRepeat, c.repeat)
+		}
+	}
+}
+
 func TestFallbackEmptyText(t *testing.T) {
 	f := NewFallback(time.UTC)
 	if _, err := f.Analyze(context.Background(), shared.AnalyzeRequest{Text: "   "}); err == nil {

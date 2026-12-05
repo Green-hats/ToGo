@@ -54,6 +54,12 @@ type Config struct {
 	Logger *slog.Logger
 	// Now returns the current time, which tests fix.
 	Now func() time.Time
+	// TelegramToken is the bot token. Empty leaves linking unavailable.
+	TelegramToken string
+	// BotUsername returns the bot's username without "@", for the deep link.
+	// Nil means the link response has a code and no URL until the poller has
+	// cached the name.
+	BotUsername func(ctx context.Context) (string, error)
 }
 
 // Analyzer turns text into tasks.
@@ -130,6 +136,10 @@ func (s *Server) routes() {
 
 	s.mux.HandleFunc("POST /api/v1/ai/analyze", s.auth(s.handleAnalyze))
 	s.mux.HandleFunc("POST /api/v1/asr/transcribe", s.auth(s.handleTranscribe))
+
+	s.mux.HandleFunc("POST /api/v1/telegram/link", s.auth(s.handleTelegramConnect))
+	s.mux.HandleFunc("GET /api/v1/telegram/link", s.auth(s.handleTelegramStatus))
+	s.mux.HandleFunc("DELETE /api/v1/telegram/link", s.auth(s.handleTelegramDisconnect))
 }
 
 // user is what the auth middleware puts in the request's context.

@@ -133,8 +133,12 @@ type Task struct {
 	Priority Priority `json:"priority"`
 	// DueAt is when the task is due, or the zero time. RFC 3339 on the wire.
 	DueAt time.Time `json:"dueAt,omitzero"`
-	// RemindAt is when to nudge the user, or the zero time.
+	// RemindAt is when to nudge the user, or the zero time. It is UTC; a
+	// repeating reminder steps it forward in the user's time zone.
 	RemindAt time.Time `json:"remindAt,omitzero"`
+	// RemindRepeat is how a reminder recurs after it fires: "" once, "daily"
+	// or "weekly". The clock time stays the wall time of RemindAt.
+	RemindRepeat string `json:"remindRepeat,omitempty"`
 	// Tags are the task's labels, kept sorted and deduplicated.
 	Tags []string `json:"tags,omitempty"`
 	// List groups tasks, such as a project or a context ("工作", "家里"). The
@@ -170,6 +174,7 @@ func (t *Task) Normalize() {
 	}
 	t.Tags = NormalizeTags(t.Tags)
 	t.List = trimSpace(t.List)
+	t.RemindRepeat = NormalizeRepeat(t.RemindRepeat)
 	if t.Source == "" {
 		t.Source = SourceManual
 	}
@@ -177,9 +182,10 @@ func (t *Task) Normalize() {
 
 // Sources a task records where it came from.
 const (
-	SourceManual = "manual"
-	SourceAI     = "ai"
-	SourceVoice  = "voice"
+	SourceManual   = "manual"
+	SourceAI       = "ai"
+	SourceVoice    = "voice"
+	SourceTelegram = "telegram"
 )
 
 // Memory is one thing the assistant remembers about the user: a preference, a
@@ -271,6 +277,9 @@ type Draft struct {
 	DueAt time.Time `json:"dueAt,omitzero"`
 	// RemindAt is when to remind the user, if the user said so.
 	RemindAt time.Time `json:"remindAt,omitzero"`
+	// RemindRepeat is "", "daily" or "weekly", when the user asked for a
+	// repeating reminder.
+	RemindRepeat string `json:"remindRepeat,omitempty"`
 	// Tags are labels the user's words suggest.
 	Tags []string `json:"tags,omitempty"`
 	// List is the group the task belongs to.
@@ -296,6 +305,7 @@ func (d *Draft) Normalize() {
 		d.Priority = PriorityNone
 	}
 	d.Tags = NormalizeTags(d.Tags)
+	d.RemindRepeat = NormalizeRepeat(d.RemindRepeat)
 	if d.Confidence < 0 {
 		d.Confidence = 0
 	}
@@ -454,6 +464,26 @@ type Transcript struct {
 	DurationMs int `json:"durationMs,omitempty"`
 	// Service names the recognizer that answered.
 	Service string `json:"service,omitempty"`
+}
+
+// TelegramStatus is the link between an account and a Telegram chat.
+//
+// A connect call fills Code and URL. The URL is a one-time deep link
+// (https://t.me/<bot>?start=<code>). A later read reports Linked once the
+// bot has seen that /start.
+type TelegramStatus struct {
+	// Linked says a chat is bound to the account.
+	Linked bool `json:"linked"`
+	// Bot is the bot's username, without "@".
+	Bot string `json:"bot,omitempty"`
+	// URL is the deep link the user opens to finish connecting.
+	URL string `json:"url,omitempty"`
+	// Code is the one-time start payload. It is also embedded in URL.
+	Code string `json:"code,omitempty"`
+	// ExpiresAt is when an unused code stops working.
+	ExpiresAt time.Time `json:"expiresAt,omitzero"`
+	// Chat is the linked Telegram username, when the user has one.
+	Chat string `json:"chat,omitempty"`
 }
 
 // Health is the cloud's answer to a health check.

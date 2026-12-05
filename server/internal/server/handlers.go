@@ -165,6 +165,7 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	user := authedUser(r)
 	ctx := r.Context()
 	now := s.now().UTC()
+	s.rememberTZ(r, user.ID)
 
 	// The server clock is authoritative for the cursor. A device whose clock
 	// runs ahead would otherwise skip what others wrote.
@@ -250,6 +251,7 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 	user := authedUser(r)
 	ctx := r.Context()
 	now := s.now().UTC()
+	s.rememberTZ(r, user.ID)
 
 	// One extra row tells whether more wait without guessing at the count.
 	tasks, err := s.cfg.Store.TasksSince(ctx, user.ID, since, limit+1)
@@ -409,5 +411,3 @@ func subtleEqual(a, b string) bool {
 	}
 	return diff == 0
 }
-
-

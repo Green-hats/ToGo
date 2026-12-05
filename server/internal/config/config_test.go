@@ -577,6 +577,41 @@ func TestBlankEnvironmentDoesNotOverride(t *testing.T) {
 	}
 }
 
+func TestTelegramTokenSources(t *testing.T) {
+	dir := t.TempDir()
+	path := writeYAML(t, dir, "togo.yaml", `
+telegram:
+  token: "${TOGO_TELEGRAM_TOKEN:-}"
+  token_env: BOT_TOKEN
+  poll_timeout: 25s
+`)
+	s := mustLoad(t, Source{Path: path, Lookup: lookupOf(map[string]string{"BOT_TOKEN": "from-env"})})
+	if s.Telegram.Token != "from-env" || s.Telegram.PollTimeout != 25*time.Second {
+		t.Fatalf("telegram = %+v", s.Telegram)
+	}
+	s = mustLoad(t, Source{Path: path, Lookup: lookupOf(map[string]string{
+		"TOGO_TELEGRAM_TOKEN": "override",
+		"BOT_TOKEN":           "from-env",
+	})})
+	if s.Telegram.Token != "override" {
+		t.Fatalf("env override = %q", s.Telegram.Token)
+	}
+	flagToken := "flag-token"
+	s = mustLoad(t, Source{
+		Path:   path,
+		Flags:  Overrides{TelegramToken: &flagToken},
+		Lookup: lookupOf(map[string]string{"TOGO_TELEGRAM_TOKEN": "override", "BOT_TOKEN": "from-env"}),
+	})
+	if s.Telegram.Token != "flag-token" {
+		t.Fatalf("flag = %q", s.Telegram.Token)
+	}
+
+	bad := writeYAML(t, dir, "bad.yaml", "telegram:\n  poll_timeout: 2m\n")
+	if _, err := Load(Source{Path: bad}); err == nil {
+		t.Fatal("a poll longer than 50s should fail")
+	}
+}
+
 func TestFileTooLarge(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "togo.yaml")

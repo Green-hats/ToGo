@@ -64,6 +64,10 @@ type Settings struct {
 	ASRPerDay   int
 	AI          provider.Endpoint
 	ASR         provider.Endpoint
+	// Telegram is the bot that delivers reminders and accepts tasks. A blank
+	// token leaves the feature off: the server still runs, and reminders stay
+	// on the devices.
+	Telegram Telegram
 	// LoadedFrom is the file that was read. Empty means no file was present
 	// and only defaults, the environment and flags were used.
 	LoadedFrom string
@@ -88,6 +92,8 @@ type Overrides struct {
 	ASRKey      *string
 	ASRModel    *string
 	ASRPerDay   *int
+	// TelegramToken overrides telegram.token when the flag was passed.
+	TelegramToken *string
 }
 
 // Source is everything Load consults.
@@ -162,6 +168,9 @@ func Load(src Source) (Settings, error) {
 	if settings.ASRPerDay < 0 {
 		probs = append(probs, "quotas.asr_per_day: must be zero or positive")
 	}
+	if settings.Telegram.PollTimeout < 0 || settings.Telegram.PollTimeout > 50*time.Second {
+		probs = append(probs, "telegram.poll_timeout: must be between 1s and 50s")
+	}
 
 	ai, aiErr := provider.NormalizeAI(settings.AI)
 	if aiErr != nil {
@@ -191,6 +200,9 @@ func Load(src Source) (Settings, error) {
 	if settings.ASRPerDay == 0 {
 		settings.ASRPerDay = defaultDailyQuota
 	}
+	if settings.Telegram.PollTimeout <= 0 {
+		settings.Telegram.PollTimeout = 25 * time.Second
+	}
 	shareKeys(&settings)
 	noteMissingKeyEnv(&settings, bits)
 	return settings, nil
@@ -202,14 +214,23 @@ func defaults() Settings {
 		DB:        defaultDB,
 		AIPerDay:  defaultDailyQuota,
 		ASRPerDay: defaultDailyQuota,
+		Telegram:  Telegram{PollTimeout: 25 * time.Second},
 	}
+}
+
+// Telegram is the bot configuration after resolution. Token is empty when the
+// feature is off. PollTimeout is how long getUpdates waits; the Bot API allows
+// up to 50 seconds.
+type Telegram struct {
+	Token       string
+	PollTimeout time.Duration
 }
 
 // keyEnv remembers api_key_env fields so a variable that was named but unset
 // can be reported after flags have had a chance to supply the key.
 type keyEnv struct {
-	aiName, asrName   string
-	aiUnset, asrUnset bool
+	aiName, asrName, tgName    string
+	aiUnset, asrUnset, tgUnset bool
 }
 
 func locate(src Source) (path string, data []byte, found bool, err error) {
@@ -288,13 +309,20 @@ func readConfig(path string, optional bool) ([]byte, error) {
 }
 
 type rawFile struct {
-	Listen *string      `yaml:"listen"`
-	DB     *string      `yaml:"db"`
-	Secret *string      `yaml:"secret"`
-	Signup *rawSignup   `yaml:"signup"`
-	Quotas *rawQuotas   `yaml:"quotas"`
-	AI     *rawEndpoint `yaml:"ai"`
-	ASR    *rawEndpoint `yaml:"asr"`
+	Listen   *string      `yaml:"listen"`
+	DB       *string      `yaml:"db"`
+	Secret   *string      `yaml:"secret"`
+	Signup   *rawSignup   `yaml:"signup"`
+	Quotas   *rawQuotas   `yaml:"quotas"`
+	AI       *rawEndpoint `yaml:"ai"`
+	ASR      *rawEndpoint `yaml:"asr"`
+	Telegram *rawTelegram `yaml:"telegram"`
+}
+
+type rawTelegram struct {
+	Token       *string          `yaml:"token"`
+	TokenEnv    *string          `yaml:"token_env"`
+	PollTimeout flexibleDuration `yaml:"poll_timeout"`
 }
 
 type rawSignup struct {
@@ -449,7 +477,38 @@ func applyFile(s *Settings, raw *rawFile, lookup Lookup, probs *[]string) keyEnv
 	if raw.ASR != nil {
 		bits.asrName, bits.asrUnset = applyEndpoint(&s.ASR, "asr", raw.ASR, lookup, probs)
 	}
+	if raw.Telegram != nil {
+		bits.tgName, bits.tgUnset = applyTelegram(&s.Telegram, raw.Telegram, lookup, probs)
+	}
 	return bits
+}
+
+// applyTelegram copies the telegram section. token_env is read only when
+// token is empty, the same way api_key_env works for the model providers.
+func applyTelegram(tg *Telegram, raw *rawTelegram, lookup Lookup, probs *[]string) (envName string, unset bool) {
+	var token string
+	if raw.Token != nil {
+		token = expandField("telegram.token", *raw.Token, lookup, probs)
+	}
+	if raw.TokenEnv != nil {
+		envName = expandField("telegram.token_env", *raw.TokenEnv, lookup, probs)
+		if envName != "" && !envNamePattern.MatchString(envName) {
+			*probs = append(*probs, "telegram.token_env: "+strconv.Quote(envName)+" is not an environment variable name")
+			envName = ""
+		}
+	}
+	if token == "" && envName != "" {
+		if v, ok := nonempty(lookup, envName); ok {
+			token = v
+		} else {
+			unset = true
+		}
+	}
+	tg.Token = token
+	if raw.PollTimeout.present {
+		tg.PollTimeout = raw.PollTimeout.d
+	}
+	return envName, unset
 }
 
 var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -538,6 +597,7 @@ func applyEnv(s *Settings, lookup Lookup, probs *[]string) {
 	overrideString(&s.ASR.APIKey, "TOGO_ASR_API_KEY", lookup)
 	overrideString(&s.ASR.Model, "TOGO_ASR_MODEL", lookup)
 	overrideInt(&s.ASRPerDay, "TOGO_ASR_PER_DAY", lookup, probs)
+	overrideString(&s.Telegram.Token, "TOGO_TELEGRAM_TOKEN", lookup)
 }
 
 func applyFlags(s *Settings, fl Overrides) {
@@ -562,6 +622,7 @@ func applyFlags(s *Settings, fl Overrides) {
 	if fl.ASRPerDay != nil {
 		s.ASRPerDay = *fl.ASRPerDay
 	}
+	setString(&s.Telegram.Token, fl.TelegramToken)
 }
 
 func setString(dst *string, src *string) {
@@ -643,6 +704,9 @@ func noteMissingKeyEnv(s *Settings, bits keyEnv) {
 	}
 	if bits.asrUnset && bits.asrName != "" && s.ASR.APIKey == "" && s.ASR.Provider != provider.ProviderNone {
 		s.Notes = append(s.Notes, Note{Warn: true, Text: "asr.api_key_env: " + bits.asrName + " is unset"})
+	}
+	if bits.tgUnset && bits.tgName != "" && s.Telegram.Token == "" {
+		s.Notes = append(s.Notes, Note{Warn: true, Text: "telegram.token_env: " + bits.tgName + " is unset"})
 	}
 }
 

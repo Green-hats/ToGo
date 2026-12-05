@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"togo/parser"
+	"togo/server/internal/telegram"
 	"togo/server/store"
 	"togo/shared"
 )
@@ -412,6 +413,43 @@ func TestServerRecoversFromPanic(t *testing.T) {
 	s.ServeHTTP(rec, req)
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d", rec.Code)
+	}
+}
+
+func TestTelegramLinkEndpoint(t *testing.T) {
+	f := newFixture(t, func(cfg *Config) {
+		cfg.TelegramToken = "test-token"
+		cfg.BotUsername = func(context.Context) (string, error) { return "togo_bot", nil }
+	})
+	session := f.register("ada@example.com")
+	var status shared.TelegramStatus
+	if code := f.do(http.MethodPost, "/api/v1/telegram/link", session.Token, map[string]any{}, nil, &status); code != http.StatusOK {
+		t.Fatalf("connect: status %d", code)
+	}
+	if status.URL != telegram.StartURL("togo_bot", status.Code) || status.Code == "" {
+		t.Fatalf("link = %+v", status)
+	}
+	if _, err := f.db.RedeemTelegramCode(context.Background(), status.Code, 42, "ada", f.now); err != nil {
+		t.Fatal(err)
+	}
+	var got shared.TelegramStatus
+	if code := f.do(http.MethodGet, "/api/v1/telegram/link", session.Token, nil, nil, &got); code != http.StatusOK || !got.Linked || got.Chat != "ada" {
+		t.Fatalf("status %d %+v", code, got)
+	}
+	if _, err := f.db.RedeemTelegramCode(context.Background(), status.Code, 7, "other", f.now.Add(time.Minute)); err == nil {
+		t.Fatal("a spent code should not link another chat")
+	}
+	if code := f.do(http.MethodDelete, "/api/v1/telegram/link", session.Token, nil, nil, nil); code != http.StatusNoContent {
+		t.Fatalf("disconnect: status %d", code)
+	}
+	if code := f.do(http.MethodGet, "/api/v1/telegram/link", session.Token, nil, nil, &got); code != http.StatusOK || got.Linked {
+		t.Fatalf("after disconnect: %d %+v", code, got)
+	}
+
+	plain := newFixture(t)
+	session = plain.register("bea@example.com")
+	if code := plain.do(http.MethodPost, "/api/v1/telegram/link", session.Token, map[string]any{}, nil, nil); code != http.StatusServiceUnavailable {
+		t.Fatalf("unconfigured connect: status %d", code)
 	}
 }
 

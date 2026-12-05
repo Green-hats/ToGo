@@ -102,17 +102,14 @@ func (f *Fallback) Analyze(ctx context.Context, req shared.AnalyzeRequest) (shar
 	}
 	rest = strings.TrimSpace(rest)
 
-	// The date and the time.
-	if due, remainder, ok := parseWhen(rest, now, loc); ok {
-		draft.DueAt = due
-		rest = remainder
-	}
-
-	// A reminder the user stated apart from the due time, such as "提醒我".
-	if remind, remainder, ok := parseReminder(rest, now, loc); ok {
-		draft.RemindAt = remind
-		rest = remainder
-	}
+	// "每天" / "每周五" decide the repeat and leave a plain day word behind,
+	// so the time parser still sees "周五" or "早上九点".
+	repeat, rest := extractRepeat(rest)
+	lead, rest := extractLead(rest)
+	due, remind, rest := resolveTimes(rest, now, loc, lead)
+	draft.DueAt = due
+	draft.RemindAt = remind
+	draft.RemindRepeat = repeat
 
 	// "完成" as a status, for logging what was done.
 	if strings.Contains(rest, "已完成") || strings.HasPrefix(strings.ToLower(rest), "done ") {
@@ -123,18 +120,38 @@ func (f *Fallback) Analyze(ctx context.Context, req shared.AnalyzeRequest) (shar
 
 	draft.Title = tidyTitle(rest)
 	if draft.Title == "" {
-		draft.Title = tidyTitle(text)
+		// "remind me at 9am" names a time and nothing else. Keep a title so
+		// the draft can still be saved.
+		if !draft.RemindAt.IsZero() || !draft.DueAt.IsZero() {
+			if containsHan(text) {
+				draft.Title = "提醒"
+			} else {
+				draft.Title = "Reminder"
+			}
+		} else {
+			draft.Title = tidyTitle(text)
+		}
 	}
 	if draft.Title == "" {
 		return shared.AnalyzeResult{}, ErrNotConfigured
 	}
 
-	// A due time on a task said in the past tense is what the assistant is
-	// least sure about, so it says so.
-	if !draft.DueAt.IsZero() {
+	// A time the rules inferred is what the assistant is least sure about, so
+	// it says which fields it filled.
+	switch {
+	case !draft.RemindAt.IsZero() && !draft.DueAt.IsZero() && !draft.RemindAt.Equal(draft.DueAt):
+		draft.Confidence = 0.6
+		draft.Rationale = "按输入里的时间设置了截止和提醒，请确认。"
+	case !draft.RemindAt.IsZero():
+		draft.Confidence = 0.6
+		draft.Rationale = "按输入里的时间设置了提醒，请确认。"
+		if draft.RemindRepeat != "" {
+			draft.Rationale = "按输入里的时间设置了重复提醒，请确认。"
+		}
+	case !draft.DueAt.IsZero():
 		draft.Confidence = 0.6
 		draft.Rationale = "按输入里的时间词推断的日期，请确认。"
-	} else {
+	default:
 		draft.Rationale = "没有识别到时间，只有标题。"
 	}
 
@@ -184,10 +201,21 @@ func parseWhen(text string, now time.Time, loc *time.Location) (time.Time, strin
 
 	dayOffset := 0
 	foundDay := false
+	weekdayRoll := false
 	periodHint := ""
 	hintHour := 0
+	// "下周五" has to win over the shorter "下周", which is only "+7 days".
+	if delta, idx, n, ok := chineseWeekday(rest, now); ok {
+		dayOffset = delta
+		foundDay = true
+		weekdayRoll = true
+		rest = strings.TrimSpace(rest[:idx] + rest[idx+n:])
+	}
 	// An explicit date, "3月5日" or "next month 5th", wins over a relative day.
 	for _, d := range dayOffsetWords {
+		if foundDay {
+			break
+		}
 		idx := strings.Index(strings.ToLower(rest), d.word)
 		if idx < 0 {
 			continue
@@ -208,6 +236,9 @@ func parseWhen(text string, now time.Time, loc *time.Location) (time.Time, strin
 	// English weekdays: "next friday" and "friday".
 	lower := strings.ToLower(rest)
 	for i, name := range weekdayNames {
+		if foundDay {
+			break
+		}
 		if idx := strings.Index(lower, name); idx >= 0 {
 			target := time.Weekday(i)
 			delta := (int(target) - int(now.Weekday()) + 7) % 7
@@ -261,6 +292,10 @@ func parseWhen(text string, now time.Time, loc *time.Location) (time.Time, strin
 	// said at four means five o'clock today.
 	if !foundDay && hasClock && due.Before(now) {
 		due = due.AddDate(0, 0, 1)
+	}
+	// "周五早上九点" said on Friday afternoon is next Friday, not earlier today.
+	if weekdayRoll && !due.After(now) {
+		due = due.AddDate(0, 0, 7)
 	}
 	return due, strings.TrimSpace(rest), true
 }
@@ -434,20 +469,285 @@ func removeClock(text string) string {
 	return tidyTitle(text)
 }
 
-// parseReminder finds "提醒我" and the time near it.
-func parseReminder(text string, now time.Time, loc *time.Location) (time.Time, string, bool) {
-	for _, word := range []string{"提醒我", "提醒", "remind me"} {
-		idx := strings.Index(strings.ToLower(text), word)
+// remindWords are the phrases that attach a time to a reminder. Longer ones
+// come first so "提醒我" is not read as the shorter "提醒".
+var remindWords = []string{"提醒我", "remind me to", "remind me", "提醒"}
+
+// extractRepeat pulls "每天" / "每周五" / "daily" out of text. A weekly
+// weekday is rewritten as the weekday word ("每周五" → "周五") so parseWhen
+// still sees it.
+func extractRepeat(text string) (repeat, rest string) {
+	rest = text
+	if m := everyWeekday.FindStringSubmatchIndex(rest); m != nil {
+		day := rest[m[2]:m[3]]
+		rest = strings.TrimSpace(rest[:m[0]] + "周" + day + rest[m[1]:])
+		return shared.RepeatWeekly, rest
+	}
+	replacers := []struct {
+		old    string
+		repeat string
+	}{
+		{"every week", shared.RepeatWeekly},
+		{"every day", shared.RepeatDaily},
+		{"每周", shared.RepeatWeekly},
+		{"每星期", shared.RepeatWeekly},
+		{"每天", shared.RepeatDaily},
+		{"每日", shared.RepeatDaily},
+		{"weekly", shared.RepeatWeekly},
+		{"daily", shared.RepeatDaily},
+	}
+	lower := strings.ToLower(rest)
+	for _, r := range replacers {
+		idx := strings.Index(lower, r.old)
 		if idx < 0 {
 			continue
 		}
-		// The time is usually right after the words, as in "提醒我下午三点".
-		after := text[idx+len(word):]
-		if due, _, ok := parseWhen(after, now, loc); ok {
-			return due, strings.TrimSpace(text[:idx]), true
+		rest = strings.TrimSpace(rest[:idx] + rest[idx+len(r.old):])
+		return r.repeat, rest
+	}
+	return "", rest
+}
+
+var everyWeekday = regexp.MustCompile(`每(?:周|星期|礼拜)([一二三四五六日天])`)
+
+// extractLead reads "提前半小时" / "30 minutes before" and removes it.
+func extractLead(text string) (time.Duration, string) {
+	type lead struct {
+		re   *regexp.Regexp
+		unit time.Duration
+		half bool
+		bare time.Duration
+	}
+	leads := []lead{
+		{re: regexp.MustCompile(`提前\s*半\s*个?\s*小时`), bare: 30 * time.Minute},
+		{re: regexp.MustCompile(`提前\s*一刻钟?`), bare: 15 * time.Minute},
+		{re: regexp.MustCompile(`提前\s*(\d+)\s*分钟`), unit: time.Minute},
+		{re: regexp.MustCompile(`提前\s*(\d+)\s*个?\s*小时`), unit: time.Hour},
+		{re: regexp.MustCompile(`提前\s*(\d+)\s*天`), unit: 24 * time.Hour},
+		{re: regexp.MustCompile(`(?i)half an hour before`), bare: 30 * time.Minute},
+		{re: regexp.MustCompile(`(?i)an hour before`), bare: time.Hour},
+		{re: regexp.MustCompile(`(?i)(\d+)\s*minutes?\s*before`), unit: time.Minute},
+		{re: regexp.MustCompile(`(?i)(\d+)\s*hours?\s*before`), unit: time.Hour},
+	}
+	for _, l := range leads {
+		m := l.re.FindStringSubmatchIndex(text)
+		if m == nil {
+			continue
+		}
+		d := l.bare
+		if l.unit > 0 && len(m) >= 4 {
+			n, err := strconv.Atoi(text[m[2]:m[3]])
+			if err != nil || n <= 0 {
+				continue
+			}
+			d = time.Duration(n) * l.unit
+		}
+		if d <= 0 {
+			continue
+		}
+		rest := strings.TrimSpace(text[:m[0]] + text[m[1]:])
+		return d, rest
+	}
+	return 0, text
+}
+
+// resolveTimes decides due and remind. A lead ("提前半小时") makes the stated
+// time the due time and the reminder earlier by that much. A reminder phrase
+// attaches the neighbouring time to the reminder; a second time, if there is
+// one, stays the due time. With only one time, both fields use it: the user
+// is told to do the task then.
+func resolveTimes(text string, now time.Time, loc *time.Location, lead time.Duration) (due, remind time.Time, rest string) {
+	if lead > 0 {
+		cleaned := stripRemindWords(text)
+		if t, remainder, ok := parseWhen(cleaned, now, loc); ok {
+			return t, t.Add(-lead), strings.TrimSpace(stripRemindWords(remainder))
+		}
+		return time.Time{}, time.Time{}, strings.TrimSpace(cleaned)
+	}
+	idx, word := findRemind(text)
+	if idx < 0 {
+		if t, remainder, ok := parseWhen(text, now, loc); ok {
+			return t, time.Time{}, remainder
+		}
+		return time.Time{}, time.Time{}, text
+	}
+	before, after := text[:idx], text[idx+len(word):]
+	beforeClause := lastClause(before)
+	afterClause := firstClause(after)
+	bt, bok := remindTime(beforeClause, now, loc)
+	at, aok := remindTime(afterClause, now, loc)
+	switch {
+	case bok && aok:
+		remind = bt
+		due = at
+	case bok:
+		remind = bt
+		earlier := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(before), strings.TrimSpace(beforeClause)))
+		if t, _, ok := parseWhen(earlier, now, loc); ok && !sameMinute(t, bt) {
+			due = t
+		} else {
+			due = bt
+		}
+	case aok:
+		remind = at
+		due = at
+	default:
+		if t, ok := remindTime(before+" "+after, now, loc); ok {
+			remind = t
+			due = t
 		}
 	}
-	return time.Time{}, text, false
+	rest = stripRemindWords(text)
+	rest = removeUnderstoodTime(rest, now, loc)
+	return due, remind, strings.TrimSpace(rest)
+}
+
+// remindTime parses a time that belongs to a reminder. A day with no clock
+// ("周五提醒我") is 09:00, which is when a nudge is useful; a due date with
+// no clock stays the end of the day.
+func remindTime(text string, now time.Time, loc *time.Location) (time.Time, bool) {
+	t, _, ok := parseWhen(text, now, loc)
+	if !ok {
+		return time.Time{}, false
+	}
+	if _, _, clock := parseClock(text, ""); !clock {
+		lt := t.In(loc)
+		if lt.Hour() == 23 && lt.Minute() == 59 {
+			// A reminder with a day and no clock is the morning of that day.
+			// A due date with no clock stays 23:59; this only applies to the
+			// reminder side.
+			t = time.Date(lt.Year(), lt.Month(), lt.Day(), 9, 0, 0, 0, loc)
+		}
+	}
+	// "周五早上九点" said on Friday afternoon: parseWhen kept Friday because
+	// 23:59 was still ahead, then the morning clock landed in the past.
+	if _, _, _, weekday := chineseWeekday(text, now); weekday && !t.After(now) {
+		t = t.AddDate(0, 0, 7)
+	}
+	return t, true
+}
+
+func findRemind(text string) (int, string) {
+	lower := strings.ToLower(text)
+	for _, word := range remindWords {
+		idx := strings.Index(lower, word)
+		if idx >= 0 {
+			return idx, text[idx : idx+len(word)]
+		}
+	}
+	return -1, ""
+}
+
+func stripRemindWords(text string) string {
+	lower := strings.ToLower(text)
+	for _, word := range remindWords {
+		for {
+			idx := strings.Index(lower, word)
+			if idx < 0 {
+				break
+			}
+			text = text[:idx] + text[idx+len(word):]
+			lower = strings.ToLower(text)
+		}
+	}
+	return strings.TrimSpace(text)
+}
+
+func removeUnderstoodTime(text string, now time.Time, loc *time.Location) string {
+	rest := text
+	for i := 0; i < 4; i++ {
+		_, remainder, ok := parseWhen(rest, now, loc)
+		if !ok || remainder == rest {
+			break
+		}
+		rest = remainder
+	}
+	return strings.TrimSpace(rest)
+}
+
+func lastClause(s string) string {
+	s = strings.TrimSpace(s)
+	cut := 0
+	for _, sep := range []string{"，", "。", "；", ",", ";", "\n"} {
+		if i := strings.LastIndex(s, sep); i >= 0 && i+len(sep) > cut {
+			cut = i + len(sep)
+		}
+	}
+	return strings.TrimSpace(s[cut:])
+}
+
+func firstClause(s string) string {
+	s = strings.TrimSpace(s)
+	end := len(s)
+	for _, sep := range []string{"，", "。", "；", ",", ";", "\n"} {
+		if i := strings.Index(s, sep); i >= 0 && i < end {
+			end = i
+		}
+	}
+	return strings.TrimSpace(s[:end])
+}
+
+func sameMinute(a, b time.Time) bool {
+	return a.Truncate(time.Minute).Equal(b.Truncate(time.Minute))
+}
+
+func containsHan(s string) bool {
+	for _, r := range s {
+		if r >= 0x4E00 && r <= 0x9FFF {
+			return true
+		}
+	}
+	return false
+}
+
+// chineseWeekday reads "周五", "星期一", "下周五". The returned delta is the
+// number of days from today. "下周五" is the Friday of next week.
+func chineseWeekday(text string, now time.Time) (delta, idx, n int, ok bool) {
+	type word struct {
+		text string
+		day  time.Weekday
+		next bool
+	}
+	// Longer words first so "星期一" wins over "周一" and "下周五" over "周五".
+	words := []word{
+		{"下星期一", time.Monday, true}, {"下周一", time.Monday, true},
+		{"下星期二", time.Tuesday, true}, {"下周二", time.Tuesday, true},
+		{"下星期三", time.Wednesday, true}, {"下周三", time.Wednesday, true},
+		{"下星期四", time.Thursday, true}, {"下周四", time.Thursday, true},
+		{"下星期五", time.Friday, true}, {"下周五", time.Friday, true},
+		{"下星期六", time.Saturday, true}, {"下周六", time.Saturday, true},
+		{"下星期日", time.Sunday, true}, {"下星期天", time.Sunday, true}, {"下周日", time.Sunday, true},
+		{"星期一", time.Monday, false}, {"周一", time.Monday, false}, {"礼拜一", time.Monday, false},
+		{"星期二", time.Tuesday, false}, {"周二", time.Tuesday, false}, {"礼拜二", time.Tuesday, false},
+		{"星期三", time.Wednesday, false}, {"周三", time.Wednesday, false}, {"礼拜三", time.Wednesday, false},
+		{"星期四", time.Thursday, false}, {"周四", time.Thursday, false}, {"礼拜四", time.Thursday, false},
+		{"星期五", time.Friday, false}, {"周五", time.Friday, false}, {"礼拜五", time.Friday, false},
+		{"星期六", time.Saturday, false}, {"周六", time.Saturday, false}, {"礼拜六", time.Saturday, false},
+		{"星期日", time.Sunday, false}, {"星期天", time.Sunday, false}, {"周日", time.Sunday, false}, {"周天", time.Sunday, false},
+	}
+	best := -1
+	var chosen word
+	for _, w := range words {
+		i := strings.Index(text, w.text)
+		if i < 0 {
+			continue
+		}
+		if best < 0 || i < best || (i == best && len(w.text) > len(chosen.text)) {
+			best = i
+			chosen = w
+		}
+	}
+	if best < 0 {
+		return 0, 0, 0, false
+	}
+	delta = (int(chosen.day) - int(now.Weekday()) + 7) % 7
+	if chosen.next {
+		if delta == 0 {
+			delta = 7
+		}
+		delta += 7
+	}
+	return delta, best, len(chosen.text), true
 }
 
 // numericDate matches a date written with digits.
@@ -492,6 +792,9 @@ func tidyTitle(text string) string {
 	fields := strings.Fields(text)
 	text = strings.Join(fields, " ")
 	for _, prefix := range []string{"帮我", "请帮我", "记得", "提醒我", "我要", "我需要", "要", "please ", "remind me to ", "i need to ", "todo: ", "task: "} {
+		text = strings.TrimPrefix(text, prefix)
+	}
+	for _, prefix := range []string{"to ", "at "} {
 		text = strings.TrimPrefix(text, prefix)
 	}
 	text = strings.TrimSpace(text)

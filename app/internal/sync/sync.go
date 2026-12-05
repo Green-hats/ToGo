@@ -45,6 +45,8 @@ type Client struct {
 	HTTP *http.Client
 	// UserAgent names the device in the server's logs.
 	UserAgent string
+	// TZ is the user's IANA time zone, sent so the server can step reminders.
+	TZ string
 }
 
 // Errors the engine reports.
@@ -84,6 +86,9 @@ func (c *Client) call(ctx context.Context, method, path string, body, out any) e
 	req.Header.Set("Authorization", "Bearer "+c.Token)
 	if c.UserAgent != "" {
 		req.Header.Set("User-Agent", c.UserAgent)
+	}
+	if c.TZ != "" {
+		req.Header.Set("X-ToGo-TZ", c.TZ)
 	}
 	res, err := c.client().Do(req)
 	if err != nil {
@@ -188,6 +193,25 @@ func (c *Client) callPublic(ctx context.Context, method, path string, body, out 
 		return fmt.Errorf("sync: %s: %s", res.Status, truncate(string(payload), 200))
 	}
 	return json.Unmarshal(payload, out)
+}
+
+// TelegramConnect asks the cloud for a one-time link to the bot.
+func (c *Client) TelegramConnect(ctx context.Context) (shared.TelegramStatus, error) {
+	var status shared.TelegramStatus
+	err := c.call(ctx, http.MethodPost, "/api/v1/telegram/link", map[string]any{}, &status)
+	return status, err
+}
+
+// TelegramStatus reports whether this account's chat is linked.
+func (c *Client) TelegramStatus(ctx context.Context) (shared.TelegramStatus, error) {
+	var status shared.TelegramStatus
+	err := c.call(ctx, http.MethodGet, "/api/v1/telegram/link", nil, &status)
+	return status, err
+}
+
+// TelegramDisconnect forgets the linked chat.
+func (c *Client) TelegramDisconnect(ctx context.Context) error {
+	return c.call(ctx, http.MethodDelete, "/api/v1/telegram/link", nil, nil)
 }
 
 // Analyze asks the cloud's assistant to parse text into drafts.

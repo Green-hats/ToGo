@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 	priority   INTEGER NOT NULL DEFAULT 0,
 	due_at     INTEGER NOT NULL DEFAULT 0,
 	remind_at  INTEGER NOT NULL DEFAULT 0,
+	remind_repeat TEXT NOT NULL DEFAULT '',
 	tags       TEXT NOT NULL DEFAULT '',
 	list       TEXT NOT NULL DEFAULT '',
 	done_at    INTEGER NOT NULL DEFAULT 0,
@@ -101,8 +102,44 @@ CREATE TABLE IF NOT EXISTS outbox (
 	row_id  TEXT NOT NULL,
 	at      INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS reminder_seen (
+	task_id    TEXT NOT NULL,
+	occurrence INTEGER NOT NULL,
+	PRIMARY KEY (task_id, occurrence)
+);
 `
-	_, err := d.db.Exec(schema)
+	if _, err := d.db.Exec(schema); err != nil {
+		return err
+	}
+	if err := d.addColumn("tasks", "remind_repeat", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	return nil
+}
+
+// addColumn adds a column when an older database does not have it yet.
+func (d *DB) addColumn(table, column, decl string) error {
+	rows, err := d.db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = d.db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + decl)
 	return err
 }
 
@@ -151,15 +188,16 @@ func fromMillis(ms int64) time.Time {
 // time field is stored as the zero time, which JSON omits.
 func (d *DB) PutTask(ctx context.Context, t shared.Task) error {
 	_, err := d.db.ExecContext(ctx, `
-INSERT INTO tasks (id, title, notes, status, priority, due_at, remind_at, tags, list, done_at, source, created_at, updated_at, deleted_at, dirty)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+INSERT INTO tasks (id, title, notes, status, priority, due_at, remind_at, remind_repeat, tags, list, done_at, source, created_at, updated_at, deleted_at, dirty)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
 ON CONFLICT(id) DO UPDATE SET
 	title = excluded.title, notes = excluded.notes, status = excluded.status,
 	priority = excluded.priority, due_at = excluded.due_at, remind_at = excluded.remind_at,
+	remind_repeat = excluded.remind_repeat,
 	tags = excluded.tags, list = excluded.list, done_at = excluded.done_at, source = excluded.source,
 	created_at = excluded.created_at, updated_at = excluded.updated_at, deleted_at = excluded.deleted_at,
 	dirty = 1`,
-		t.ID, t.Title, t.Notes, string(t.Status), int(t.Priority), millis(t.DueAt), millis(t.RemindAt),
+		t.ID, t.Title, t.Notes, string(t.Status), int(t.Priority), millis(t.DueAt), millis(t.RemindAt), t.RemindRepeat,
 		strings.Join(t.Tags, "\x1f"), t.List, millis(t.DoneAt), t.Source,
 		millis(t.CreatedAt), millis(t.UpdatedAt), millis(t.DeletedAt))
 	return err
@@ -169,16 +207,17 @@ ON CONFLICT(id) DO UPDATE SET
 // cloud's version, not a local change.
 func (d *DB) PutCleanTask(ctx context.Context, t shared.Task) error {
 	_, err := d.db.ExecContext(ctx, `
-INSERT INTO tasks (id, title, notes, status, priority, due_at, remind_at, tags, list, done_at, source, created_at, updated_at, deleted_at, dirty)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+INSERT INTO tasks (id, title, notes, status, priority, due_at, remind_at, remind_repeat, tags, list, done_at, source, created_at, updated_at, deleted_at, dirty)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
 ON CONFLICT(id) DO UPDATE SET
 	title = excluded.title, notes = excluded.notes, status = excluded.status,
 	priority = excluded.priority, due_at = excluded.due_at, remind_at = excluded.remind_at,
+	remind_repeat = excluded.remind_repeat,
 	tags = excluded.tags, list = excluded.list, done_at = excluded.done_at, source = excluded.source,
 	created_at = excluded.created_at, updated_at = excluded.updated_at, deleted_at = excluded.deleted_at,
 	dirty = 0
 WHERE excluded.updated_at >= tasks.updated_at`,
-		t.ID, t.Title, t.Notes, string(t.Status), int(t.Priority), millis(t.DueAt), millis(t.RemindAt),
+		t.ID, t.Title, t.Notes, string(t.Status), int(t.Priority), millis(t.DueAt), millis(t.RemindAt), t.RemindRepeat,
 		strings.Join(t.Tags, "\x1f"), t.List, millis(t.DoneAt), t.Source,
 		millis(t.CreatedAt), millis(t.UpdatedAt), millis(t.DeletedAt))
 	return err
@@ -225,7 +264,7 @@ func (d *DB) TasksSince(ctx context.Context, since time.Time, limit int) ([]shar
 	return d.queryTasks(ctx, taskColumns+` WHERE updated_at >= ? ORDER BY updated_at, id LIMIT ?`, millis(since), limit)
 }
 
-const taskColumns = `SELECT id, title, notes, status, priority, due_at, remind_at, tags, list, done_at, source, created_at, updated_at, deleted_at FROM tasks`
+const taskColumns = `SELECT id, title, notes, status, priority, due_at, remind_at, remind_repeat, tags, list, done_at, source, created_at, updated_at, deleted_at FROM tasks`
 
 func (d *DB) queryTasks(ctx context.Context, query string, args ...any) ([]shared.Task, error) {
 	rows, err := d.db.QueryContext(ctx, query, args...)
@@ -251,7 +290,7 @@ func scanTask(row scanner) (shared.Task, error) {
 	var status, tags string
 	var priority int
 	var due, remind, done, created, updated, deleted int64
-	err := row.Scan(&t.ID, &t.Title, &t.Notes, &status, &priority, &due, &remind, &tags, &t.List,
+	err := row.Scan(&t.ID, &t.Title, &t.Notes, &status, &priority, &due, &remind, &t.RemindRepeat, &tags, &t.List,
 		&done, &t.Source, &created, &updated, &deleted)
 	if err != nil {
 		return shared.Task{}, err
@@ -455,6 +494,22 @@ func sortStrings(s []string) {
 			s[j], s[j-1] = s[j-1], s[j]
 		}
 	}
+}
+
+// ReminderSeen reports whether this occurrence was already announced on this
+// device. The key is the reminder's millisecond time, so the next repeat,
+// which carries a new time, is announced again.
+func (d *DB) ReminderSeen(ctx context.Context, taskID string, occurrence int64) (bool, error) {
+	var n int
+	err := d.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reminder_seen WHERE task_id = ? AND occurrence = ?`, taskID, occurrence).Scan(&n)
+	return n > 0, err
+}
+
+// MarkReminderSeen records an occurrence so a restart does not announce it again.
+func (d *DB) MarkReminderSeen(ctx context.Context, taskID string, occurrence int64) error {
+	_, err := d.db.ExecContext(ctx, `INSERT INTO reminder_seen (task_id, occurrence) VALUES (?, ?)
+ON CONFLICT(task_id, occurrence) DO NOTHING`, taskID, occurrence)
+	return err
 }
 
 // ErrNoTask is what Task returns when nothing matches.

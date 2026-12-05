@@ -10,6 +10,7 @@ import {
   type AnalyzeResult,
   type AuthState,
   type Draft,
+  type TelegramStatus,
   type MemoryCandidate,
   type MemoryInput,
   type MemoryView,
@@ -126,8 +127,9 @@ function taskHTML(task: TaskView): string {
   }
   if (task.list) badges.push(`<span class="badge">${escapeHTML(task.list)}</span>`);
   for (const tag of task.tags ?? []) badges.push(`<span class="badge">#${escapeHTML(tag)}</span>`);
-  if (task.remindAt && task.remindAt !== task.dueAt) {
-    badges.push(`<span class="badge">提醒 ${escapeHTML(shortTime(task.remindAt))}</span>`);
+  if (task.remindAt) {
+    const repeat = task.remindRepeat === "daily" ? "每天 " : task.remindRepeat === "weekly" ? "每周 " : "";
+    badges.push(`<span class="badge">提醒 ${repeat}${escapeHTML(shortTime(task.remindAt))}</span>`);
   }
   if (task.source === "ai" || task.source === "voice") {
     badges.push(`<span class="badge">${task.source === "voice" ? "语音" : "AI"}</span>`);
@@ -381,6 +383,8 @@ interface DraftCard {
     title: HTMLTextAreaElement;
     notes: HTMLTextAreaElement;
     due: HTMLInputElement;
+    remind: HTMLInputElement;
+    repeat: HTMLSelectElement;
     priority: HTMLSelectElement;
     list: HTMLInputElement;
     tags: HTMLInputElement;
@@ -437,6 +441,12 @@ function renderDrafts() {
         <textarea class="notes" rows="1" placeholder="备注（可空）"></textarea>
         <div class="task-editor__row">
           <input class="due chip-input" type="datetime-local" title="截止时间" />
+          <input class="remind chip-input" type="datetime-local" title="提醒时间" />
+          <select class="repeat chip-input" title="重复提醒">
+            <option value="">不重复</option>
+            <option value="daily">每天</option>
+            <option value="weekly">每周</option>
+          </select>
           <select class="priority chip-input" title="优先级">
             ${PRIORITIES.map((p) => `<option value="${p}">${PRIORITY_LABEL[p]}优先</option>`).join("")}
           </select>
@@ -457,12 +467,16 @@ function renderDrafts() {
     const title = wrapper.querySelector<HTMLTextAreaElement>("textarea.title")!;
     const notes = wrapper.querySelector<HTMLTextAreaElement>("textarea.notes")!;
     const due = wrapper.querySelector<HTMLInputElement>("input.due")!;
+    const remind = wrapper.querySelector<HTMLInputElement>("input.remind")!;
+    const repeat = wrapper.querySelector<HTMLSelectElement>("select.repeat")!;
     const priority = wrapper.querySelector<HTMLSelectElement>("select.priority")!;
     const list = wrapper.querySelector<HTMLInputElement>("input.list")!;
     const tags = wrapper.querySelector<HTMLInputElement>("input.tags")!;
     title.value = card.draft.title;
     notes.value = card.draft.notes ?? "";
     due.value = toLocalInput(card.draft.dueAt);
+    remind.value = toLocalInput(card.draft.remindAt);
+    repeat.value = card.draft.remindRepeat ?? "";
     priority.value = String(card.draft.priority ?? 0);
     list.value = card.draft.list ?? "";
     tags.value = (card.draft.tags ?? []).join(", ");
@@ -473,7 +487,7 @@ function renderDrafts() {
     };
     title.addEventListener("input", grow);
     queueMicrotask(grow);
-    return { draft: card.draft, elements: { title, notes, due, priority, list, tags } };
+    return { draft: card.draft, elements: { title, notes, due, remind, repeat, priority, list, tags } };
   });
 }
 
@@ -492,6 +506,8 @@ async function acceptDrafts() {
       notes: elements.notes.value.trim(),
       priority: Number(elements.priority.value),
       dueAt: elements.due.value ? new Date(elements.due.value).toISOString() : undefined,
+      remindAt: elements.remind.value ? new Date(elements.remind.value).toISOString() : undefined,
+      remindRepeat: elements.repeat.value || undefined,
       list: elements.list.value.trim(),
       tags: elements.tags.value
         .split(/[,，\s]+/)
@@ -670,6 +686,7 @@ function editTask(id: string) {
     priority: task.priority,
     dueAt: task.dueAt,
     remindAt: task.remindAt,
+    remindRepeat: task.remindRepeat,
     tags: task.tags,
     list: task.list,
     source: task.source,
@@ -694,6 +711,8 @@ function editTask(id: string) {
         status: card.draft.status,
         priority: Number(card.elements.priority.value),
         dueAt: card.elements.due.value ? new Date(card.elements.due.value).toISOString() : "",
+        remindAt: card.elements.remind.value ? new Date(card.elements.remind.value).toISOString() : "",
+        remindRepeat: card.elements.repeat.value,
         list: card.elements.list.value.trim(),
         tags: card.elements.tags.value
           .split(/[,，\s]+/)
@@ -731,6 +750,7 @@ function renderAccount() {
   ($("#signed-out") as HTMLElement).hidden = signedIn;
   if (signedIn) {
     $("#account-email").textContent = state.auth.email ?? "";
+    void refreshTelegram();
   }
   const status = $("#server-status");
   if (state.auth.server) {
@@ -939,6 +959,8 @@ function wire() {
     }
   });
   $("#sync-now").addEventListener("click", () => void doSync());
+  $("#telegram-connect").addEventListener("click", () => void connectTelegram());
+  $("#settings").addEventListener("close", () => window.clearInterval(telegramPoll));
 
   // Keyboard: what a desktop app is expected to answer to.
   document.addEventListener("keydown", (event) => {
@@ -967,6 +989,88 @@ function wire() {
   events.showView.on((view) => {
     if (view === "list" || view === "board" || view === "memory") setView(view);
   });
+  events.reminderDue.on((notice) => {
+    const text = `${notice.title} ${notice.body}`.trim();
+    if (typeof Notification === "undefined") {
+      toast(text);
+      return;
+    }
+    const show = () => {
+      const n = new Notification(notice.title, { body: notice.body });
+      n.onclick = () => window.focus();
+    };
+    if (Notification.permission === "granted") {
+      show();
+      return;
+    }
+    if (Notification.permission !== "denied") {
+      void Notification.requestPermission().then((permission) => {
+        if (permission === "granted") show();
+        else toast(text);
+      });
+      return;
+    }
+    toast(text);
+  });
+}
+
+let telegramPoll = 0;
+
+function renderTelegram(status: TelegramStatus) {
+  const button = $("#telegram-connect");
+  const label = $("#telegram-status");
+  if (status.linked) {
+    button.textContent = "断开 Telegram";
+    label.textContent = status.chat ? `已连接 @${status.chat}` : "已连接";
+    return;
+  }
+  button.textContent = "连接 Telegram";
+  label.textContent = status.url ?? "";
+}
+
+async function refreshTelegram() {
+  if (!state.auth.signedIn) return;
+  try {
+    renderTelegram(await Cloud.telegramStatus());
+  } catch {
+    // The button stays usable; the next open tries again.
+  }
+}
+
+async function connectTelegram() {
+  if (!state.auth.signedIn) {
+    toast("先登录才能连接 Telegram");
+    return;
+  }
+  try {
+    if ($("#telegram-connect").textContent === "断开 Telegram") {
+      await Cloud.telegramDisconnect();
+      renderTelegram({ linked: false });
+      toast("已断开 Telegram");
+      return;
+    }
+    const status = await Cloud.telegramConnect();
+    renderTelegram(status);
+    if (status.url) {
+      window.open(status.url, "_blank");
+      toast("在 Telegram 里点开始");
+      window.clearInterval(telegramPoll);
+      telegramPoll = window.setInterval(() => {
+        void Cloud.telegramStatus()
+          .then((next) => {
+            if (!next.linked) return;
+            window.clearInterval(telegramPoll);
+            renderTelegram(next);
+            toast("Telegram 已连接");
+          })
+          .catch(() => undefined);
+      }, 2000);
+      return;
+    }
+    toast(status.code ? `向机器人发送 /start ${status.code}` : "服务器还没有配置 Telegram");
+  } catch (err) {
+    fail(err);
+  }
 }
 
 async function authenticate(kind: "login" | "register") {
@@ -1005,6 +1109,8 @@ async function doSync() {
 async function boot() {
   wire();
   try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (tz) await Store.setTimeZone(tz);
     state.settings = await Store.getSettings();
   } catch (err) {
     console.warn("settings", err);

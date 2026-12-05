@@ -21,7 +21,7 @@ ToGo/
 | **联网同步** | 多设备增量同步；离线照常读写，联网后自动补传。删除是墓碑，会同步到每台设备。 |
 | **云端记忆** | AI 从你的话里提炼偏好 / 约定 / 事实（「会议提前十分钟提醒」），存下来跟着任务一起同步，下次解析自动带上。 |
 | **离线可用** | 不登录也能用，AI 走本机规则解析；登录后才同步、才用云端模型。 |
-| **系统提醒** | 到点弹系统通知，点通知回到任务列表。 |
+| **系统提醒** | 到点弹系统通知（没有系统接口时用页面通知），每条只响一次。登录并连接 Telegram 后，云端也会发一条。 |
 | **三种视图** | 清单（按今天/明天/以后/过期分组）、看板（拖动改状态）、记忆。 |
 
 ---
@@ -126,8 +126,39 @@ TOGO_SECRET="$(openssl rand -hex 32)" ./togo-server -addr :8080 -db /var/lib/tog
 | `TOGO_ASR_PROTOCOL` | `deepseek` | 旧名字，等同 `TOGO_ASR_PROVIDER`。两个都设时以 provider 为准 |
 | `TOGO_AI_PER_DAY` | `200` | 每个账号每天 AI 解析次数上限。`0` 也是这个默认 |
 | `TOGO_ASR_PER_DAY` | `200` | 每个账号每天语音识别次数上限 |
+| `TOGO_TELEGRAM_TOKEN` | 空 | Telegram 机器人 token。为空则不连接机器人 |
 
-对应的 flag 仍然都在（`-addr`、`-db`、`-secret`、`-open-signup`、`-signup-token`、`-ai-provider`、`-ai-base-url`、`-ai-key`、`-ai-model`、`-ai-per-day`、`-asr-provider`、`-asr-protocol`、`-asr-base-url`、`-asr-key`、`-asr-model`、`-asr-per-day`），并且优先于环境变量。
+对应的 flag 仍然都在（`-addr`、`-db`、`-secret`、`-open-signup`、`-signup-token`、`-ai-provider`、`-ai-base-url`、`-ai-key`、`-ai-model`、`-ai-per-day`、`-asr-provider`、`-asr-protocol`、`-asr-base-url`、`-asr-key`、`-asr-model`、`-asr-per-day`、`-telegram-token`），并且优先于环境变量。
+
+### Telegram 提醒
+
+机器人做两件事：到点发一条中文提醒，以及把你发给它的话记成任务。配置接在 YAML 的 `telegram` 段上（和 `ai` / `asr` 一样支持 `${VAR}` 和 `token_env`）。
+
+1. 在 Telegram 打开 [@BotFather](https://t.me/BotFather)，发送 `/newbot`，按提示起名。
+2. BotFather 回给你一串 token。不要写进仓库，放到环境变量或配置里：
+
+```yaml
+telegram:
+  token: "${TOGO_TELEGRAM_TOKEN:-}"
+  # token_env: TOGO_TELEGRAM_BOT_TOKEN
+  poll_timeout: 25s
+```
+
+```bash
+export TOGO_TELEGRAM_TOKEN="123456:abc..."
+```
+
+3. 重启 `togo-server`。启动日志里 `telegram mode=long-poll` 表示机器人在跑。
+4. 桌面端登录后，打开 **设置**，点 **连接 Telegram**。浏览器会打开 `https://t.me/<机器人>?start=<一次性口令>`，在对话里点开始。口令 15 分钟内有效，用过即废。没连上的对话一律不回复。
+5. 之后可以直接给机器人发「明天下午3点交作业，提前半小时提醒我」，或者发一条语音。它用和桌面端同一套解析（云端模型，失败或超额时用规则，记忆只参与解析、不另存），把任务写进你的账号。下次同步会拉下来。
+
+更新用 Bot API 的 `getUpdates` 长轮询，而不是 webhook。自建的单进程服务通常没有公网 HTTPS 地址；长轮询只需要能访问 `api.telegram.org`。偏移量记在数据库里，重启不会把同一条消息再处理一遍。
+
+提醒按 `remindAt` 触发，时间存 UTC，按客户端报上来的时区推算「每天 / 每周」的下一次。每条发生只发一次，完成或删除的任务不再发。消息是中文，带标题和截止时间，下面有 **完成** 和 **稍后提醒**（推迟 30 分钟；每天/每周的钟点不变）。刚创建的任务还有 **撤销** 和 **改时间**。
+
+也可以说「今天有什么」「有什么任务」「交作业那个做完了」，或用 `/today`、`/list`、`/done`、`/delete`。
+
+桌面通知走本机数据，离线也响。有 MyGo 的系统通知就用它，否则由页面发 Web Notification。和 Telegram 各发一次，互不取消。
 
 > **首个账号总能注册**，即使关闭了公开注册 —— 这样新部署可以自己建第一个账号，之后靠 `TOGO_SIGNUP_TOKEN` 控制。
 
@@ -247,6 +278,9 @@ MYGO_AUTOMATION=/tmp/togo.sock TOGO_DATA_DIR=/tmp/togo-dev /tmp/togo-e2e
 | `shared/model.go` | `Task` / `Memory` / 同步协议 / 状态与优先级解析 |
 | `server/store/store.go` | SQLite schema、带版本比较的 upsert、增量查询 |
 | `server/internal/config/` | YAML 配置、`${VAR}` 展开、环境变量和 flag 的覆盖顺序 |
+| `server/internal/remind/` | 到点发送、每天/每周的下一次、稍后提醒 |
+| `server/internal/telegram/` | Bot API 长轮询、绑定口令、把消息记成任务 |
+| `server/internal/intake/` | 机器人用的解析：模型、配额、失败时的规则 |
 | `server/internal/provider/` | AI / ASR 的 provider 注册表（内置 DeepSeek 与 OpenAI 兼容端点） |
 | `server/internal/server/` | HTTP 路由、鉴权中间件、同步与 AI/ASR 端点 |
 | `server/internal/auth/` | PBKDF2 密码哈希、token 签发（库里只存摘要） |
@@ -272,7 +306,8 @@ notes       备注
 status      open / doing / done / archived
 priority    0 无 / 1 低 / 2 中 / 3 高
 dueAt       截止时间（零值表示没有）
-remindAt    提醒时间
+remindAt    提醒时间（UTC）
+remindRepeat  空 / daily / weekly
 tags[]      标签
 list        清单
 source      manual / ai / voice / sync

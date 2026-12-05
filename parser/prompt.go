@@ -45,6 +45,7 @@ JSON 结构：
       "priority": 0,
       "dueAt": "2026-01-02T15:04:05+08:00 或 省略",
       "remindAt": "同上，或省略",
+      "remindRepeat": "daily、weekly，或省略",
       "tags": ["标签"],
       "list": "清单名",
       "confidence": 0.9,
@@ -62,7 +63,9 @@ JSON 结构：
 2. status 只能是 open、doing、done、archived 之一，默认 open。
 3. priority 是 0（无）、1（低）、2（中）、3（高）。用户说"紧急""重要""必须"时用 3。
 4. 时间一律用带时区偏移的 RFC 3339。用户说相对时间（明天、下周一、后天晚上）时，以"当前时间"为准换算。
-5. 用户没说的字段不要编造：dueAt、remindAt 没提就省略，tags 和 list 没有合适的就省略，priority 没提就用 0。
+5. 用户没说的字段不要编造：dueAt、remindAt、remindRepeat 没提就省略，tags 和 list 没有合适的就省略，priority 没提就用 0。
+5a. 用户说「提醒我」「remind me」时，那个时间写入 remindAt。只有一个时间时，dueAt 用同一个时刻（到点就去做）。「明天下午3点交作业，提前半小时提醒我」这种：dueAt 是下午3点，remindAt 是提前的那个时刻。
+5b. 「每天」「每日」「daily」把 remindRepeat 设为 daily；「每周」「每周五」「weekly」设为 weekly。没说重复就省略 remindRepeat。
 6. tags 和 list 优先复用"用户已有的标签/清单"里的词，不要造同义词。
 7. 标题去掉日期、标签、清单等已经放进其他字段的部分，但保留动作和对象，例如"明天下午三点跟张总开会对一下预算 #工作"的标题是"跟张总开会对一下预算"。
 8. 只有当用户明确表达了长期偏好、习惯或身份事实时才写 memories；一次性的任务不要写进 memories。
