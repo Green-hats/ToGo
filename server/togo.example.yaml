@@ -1,0 +1,57 @@
+# ToGo 云服务配置。
+#
+# 复制成 togo.yaml 再改。key 不要写进文件：
+#   ${VAR}        变量没设置时，启动直接失败
+#   ${VAR:-默认}  变量没设置或为空白时用默认值，默认值可以是空
+#   api_key_env   api_key 为空时，改从命名的环境变量读
+#
+# 优先级：显式命令行参数 > 同名 TOGO_* 环境变量 > 这个文件 > 内置默认。
+# 工作目录里没有 togo.yaml 或 config.yaml 时，按原来的参数和环境变量启动。
+
+# 监听地址。环境变量 TOGO_ADDR，参数 -addr
+listen: ":8080"
+
+# SQLite 路径。环境变量 TOGO_DB，参数 -db
+db: togo.db
+
+# 签发登录 token 的密钥。留空则这次运行临时生成，重启后要重新登录。
+# 环境变量 TOGO_SECRET，参数 -secret
+secret: "${TOGO_SECRET:-}"
+
+# 注册。第一个账号始终可以创建，方便新部署自己建管理员。
+signup:
+  # 环境变量 TOGO_OPEN_SIGNUP，参数 -open-signup
+  open: false
+  # 关闭公开注册后，注册请求要带的口令。环境变量 TOGO_SIGNUP_TOKEN，参数 -signup-token
+  token: "${TOGO_SIGNUP_TOKEN:-}"
+
+# 每个账号每天的上限。0 表示用内置默认 200。
+quotas:
+  ai_per_day: 200 # TOGO_AI_PER_DAY，-ai-per-day
+  asr_per_day: 200 # TOGO_ASR_PER_DAY，-asr-per-day
+
+# 任务解析。provider 可以是 deepseek、openai、none。
+# openai 指任何 OpenAI 兼容的 /chat/completions，不只是 api.openai.com，换 base_url 即可。
+# none，或者不是 none 但没有 key，都会退回内置规则解析。
+ai:
+  provider: deepseek
+  base_url: https://api.deepseek.com
+  api_key: "${TOGO_AI_API_KEY:-}"
+  # api_key 为空时才用。变量名按部署环境改，例如 DEEPSEEK_API_KEY。
+  # api_key_env: DEEPSEEK_API_KEY
+  model: deepseek-flash
+  timeout: 45s
+  options:
+    temperature: 0.2 # 0 到 2；不写或写 0 都用客户端默认 0.2
+    max_tokens: 1200
+
+# 语音识别。provider 可以是 deepseek、openai、none。
+# deepseek 走 /v1/tools/asr，不看 model。
+# openai 走 /audio/transcriptions，默认模型 whisper-1。
+# 自建 faster-whisper / whisper.cpp：provider 用 openai，base_url 指到那个服务。
+# 与 ai 的 provider 相同、且这里没给 key 时，沿用 ai 的 key。一个 DeepSeek key 够两边用。
+asr:
+  provider: deepseek
+  base_url: https://api.deepseek.com
+  api_key: "${TOGO_AI_API_KEY:-}"
+  timeout: 90s

@@ -43,50 +43,91 @@ bun run dev          # 启动应用，改前端即时热更新
 ```bash
 cd server
 go build -o togo-server ./cmd/togo-server
+cp togo.example.yaml /etc/togo/togo.yaml   # 再改路径和密钥
 ```
 
-```bash
-# 最小可用：AI 用内置规则解析，语音不启用
-TOGO_SECRET="换成一段随机字符串" \
-TOGO_DB="/var/lib/togo/togo.db" \
-./togo-server -addr :8080
+配置集中在一个 YAML 文件里。`-config` 指定路径；不指定时，先找工作目录下的 `togo.yaml`，没有再找 `config.yaml`。两个都不存在时，仍按原来的 flag 和环境变量启动。样例是 `server/togo.example.yaml`，AI 和语音都走 DeepSeek，因为一个 key 两边够用。
+
+```yaml
+listen: ":8080"
+db: "/var/lib/togo/togo.db"
+secret: "${TOGO_SECRET:-}"
+
+ai:
+  provider: deepseek                 # deepseek、openai 或 none
+  base_url: https://api.deepseek.com
+  api_key: "${TOGO_AI_API_KEY:-}"    # 或者 api_key_env: DEEPSEEK_API_KEY
+  model: deepseek-flash
+
+asr:
+  provider: deepseek
+  base_url: https://api.deepseek.com
+  api_key: "${TOGO_AI_API_KEY:-}"    # 与 ai 同 provider 且留空时，会沿用 ai 的 key
 ```
 
-接上 DeepSeek（推荐，一个 key 同时给 AI 和语音用）：
+`ai` 和 `asr` 各自选 provider，不必相同。上游有两种，`none` 用来关掉这一路：
+
+| provider | 任务解析 | 语音 |
+| --- | --- | --- |
+| `deepseek` | `POST /chat/completions`，默认模型 `deepseek-flash` | `POST /v1/tools/asr`，不需要 model |
+| `openai` | 同样是 `/chat/completions`，默认模型 `gpt-4o-mini` | `POST /audio/transcriptions`，默认模型 `whisper-1` |
+| `none` | 用内置规则解析 | 语音按钮不可用 |
+
+`openai` 指的是协议，不是只能连 api.openai.com。把 `base_url` 指到任何兼容端点即可，包括自建的 faster-whisper。要再接别的供应商，在进程里的 provider 注册表上加一个 builder，不用改这两段配置的形状。
 
 ```bash
 export TOGO_SECRET="$(openssl rand -hex 32)"
-export TOGO_AI_API_KEY="sk-..."        # DeepSeek 的 key
-export TOGO_ASR_API_KEY="$TOGO_AI_API_KEY"
-
-./togo-server -addr :8080 -db /var/lib/togo/togo.db
+export TOGO_AI_API_KEY="sk-..."          # DeepSeek 的 key，文件里用 ${TOGO_AI_API_KEY:-} 引用
+./togo-server -config /etc/togo/togo.yaml
 ```
 
 启动日志会告诉你这个部署能做什么：
 
 ```
-level=INFO msg="analyzer" model=deepseek-flash endpoint=https://api.deepseek.com
-level=INFO msg="transcriber" endpoint=https://api.deepseek.com protocol=deepseek
+level=INFO msg=config file=/etc/togo/togo.yaml
+level=INFO msg=analyzer provider=deepseek model=deepseek-flash endpoint=https://api.deepseek.com
+level=INFO msg=transcriber provider=deepseek endpoint=https://api.deepseek.com model=""
 level=INFO msg=listening addr=:8080 db=/var/lib/togo/togo.db
 ```
 
-**全部环境变量：**
+取值优先级，从高到低：
+
+1. 这次命令行里**真正写了**的 flag（没写的 flag 不参与）
+2. 已设置且非空白的 `TOGO_*` 环境变量
+3. 配置文件。`${VAR}` 在变量没设置时启动失败；`${VAR:-默认}` 允许为空。`api_key_env` 只在 `api_key` 为空时才读
+4. 内置默认（监听 `:8080`，数据库 `togo.db`，provider `deepseek`，每天 200 次）
+
+启动时会检查 provider、地址和选项。有多处错误会一次列出来，而不是停在第一个。
+
+不配 key 也能跑：AI 退回内置规则，语音不启用。
+
+```bash
+TOGO_SECRET="$(openssl rand -hex 32)" ./togo-server -addr :8080 -db /var/lib/togo/togo.db
+```
+
+**环境变量（覆盖配置文件里的同名项）：**
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
+| `TOGO_CONFIG` | 空 | 配置文件路径。指定了但文件不存在会启动失败 |
 | `TOGO_ADDR` | `:8080` | 监听地址 |
 | `TOGO_DB` | `togo.db` | SQLite 文件路径 |
 | `TOGO_SECRET` | 随机生成 | 签发会话 token 的密钥。**不设的话每次重启都要重新登录** |
 | `TOGO_OPEN_SIGNUP` | `false` | 是否允许陌生人注册 |
 | `TOGO_SIGNUP_TOKEN` | 空 | 注册口令（关闭公开注册时用） |
-| `TOGO_AI_BASE_URL` | `https://api.deepseek.com` | 任意 OpenAI 兼容端点 |
+| `TOGO_AI_PROVIDER` | `deepseek` | `deepseek`、`openai` 或 `none` |
+| `TOGO_AI_BASE_URL` | 随 provider | DeepSeek 为 `https://api.deepseek.com`，OpenAI 为 `https://api.openai.com/v1` |
 | `TOGO_AI_API_KEY` | 空 | key；为空则用内置规则解析 |
-| `TOGO_AI_MODEL` | `deepseek-flash` | 模型名 |
-| `TOGO_ASR_BASE_URL` | `https://api.deepseek.com` | 语音识别端点 |
-| `TOGO_ASR_API_KEY` | 空 | key；为空则语音按钮不可用 |
-| `TOGO_ASR_PROTOCOL` | `deepseek` | `deepseek` 或 `openai`（后者的模型名用 `TOGO_ASR_MODEL`） |
-| `TOGO_AI_PER_DAY` | `200` | 每个账号每天 AI 解析次数上限 |
+| `TOGO_AI_MODEL` | 随 provider | DeepSeek 为 `deepseek-flash` |
+| `TOGO_ASR_PROVIDER` | `deepseek` | 语音的 provider。没设时仍认下面的 `TOGO_ASR_PROTOCOL` |
+| `TOGO_ASR_BASE_URL` | 随 provider | 同 AI。provider 是 `openai` 且这里没设时，不再默认指到 DeepSeek |
+| `TOGO_ASR_API_KEY` | 空 | key；为空则看能不能沿用 AI 的 key，不能则语音按钮不可用 |
+| `TOGO_ASR_MODEL` | 空 / `whisper-1` | 只对 `openai` 有意义 |
+| `TOGO_ASR_PROTOCOL` | `deepseek` | 旧名字，等同 `TOGO_ASR_PROVIDER`。两个都设时以 provider 为准 |
+| `TOGO_AI_PER_DAY` | `200` | 每个账号每天 AI 解析次数上限。`0` 也是这个默认 |
 | `TOGO_ASR_PER_DAY` | `200` | 每个账号每天语音识别次数上限 |
+
+对应的 flag 仍然都在（`-addr`、`-db`、`-secret`、`-open-signup`、`-signup-token`、`-ai-provider`、`-ai-base-url`、`-ai-key`、`-ai-model`、`-ai-per-day`、`-asr-provider`、`-asr-protocol`、`-asr-base-url`、`-asr-key`、`-asr-model`、`-asr-per-day`），并且优先于环境变量。
 
 > **首个账号总能注册**，即使关闭了公开注册 —— 这样新部署可以自己建第一个账号，之后靠 `TOGO_SIGNUP_TOKEN` 控制。
 
@@ -154,7 +195,7 @@ DeepSeek ASR 的限制也一并处理了：单声道、16 kHz、最长 120 秒�
 
 > `mygo.config.ts` 里必须保留 `macos.infoPlist.NSMicrophoneUsageDescription`。macOS 会**直接杀掉**没有用途说明却申请麦克风的进程 —— 少这一行，语音按钮按下去应用就没了。
 
-**换成开源方案**：`TOGO_ASR_PROTOCOL=openai` + `TOGO_ASR_MODEL=whisper-1` + 把 `TOGO_ASR_BASE_URL` 指向自建的 faster-whisper / whisper.cpp server 即可，不用改代码。
+**换成别的服务**：配置里把 `asr.provider` 设为 `openai`，`asr.model` 设为 `whisper-1`，`asr.base_url` 指向自建的 faster-whisper / whisper.cpp。不写配置文件时，原来的 `TOGO_ASR_PROTOCOL=openai` 仍然有效。
 
 ---
 
@@ -211,6 +252,8 @@ MYGO_AUTOMATION=/tmp/togo.sock TOGO_DATA_DIR=/tmp/togo-dev /tmp/togo-e2e
 | --- | --- |
 | `shared/model.go` | `Task` / `Memory` / 同步协议 / 状态与优先级解析 |
 | `server/store/store.go` | SQLite schema、带版本比较的 upsert、增量查询 |
+| `server/internal/config/` | YAML 配置、`${VAR}` 展开、环境变量和 flag 的覆盖顺序 |
+| `server/internal/provider/` | AI / ASR 的 provider 注册表（内置 DeepSeek 与 OpenAI 兼容端点） |
 | `server/internal/server/` | HTTP 路由、鉴权中间件、同步与 AI/ASR 端点 |
 | `server/internal/auth/` | PBKDF2 密码哈希、token 签发（库里只存摘要） |
 | `server/internal/asr/` | DeepSeek / OpenAI 兼容的语音识别客户端 |
