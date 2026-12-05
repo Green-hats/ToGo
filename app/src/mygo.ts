@@ -231,8 +231,15 @@ export const Store = {
   /** SaveMemory creates or changes a memory. */
   saveMemory: bind<[MemoryInput], MemoryView>("Store.SaveMemory", (in_: MemoryInput) => [in_]),
   /**
-   * SaveSettings stores the settings, and re-points the sync engine at the new
-   * cloud.
+   * SaveSettings stores the settings and, when the cloud address changed, points
+   * the sync engine at it.
+   *
+   * A different address drops the session (token, account, cursor, last sync)
+   * before the new address is published. Local tasks stay, including dirty
+   * ones: this database is the user's copy, and deleting it would throw away
+   * work that exists only here. Dirty rows upload after the next sign-in. Clean
+   * rows are not pushed again unless the user edits them, so switching between
+   * two populated servers can leave both histories side by side, merged by id.
    */
   saveSettings: bind<[Settings], Settings>("Store.SaveSettings", (cfg: Settings) => [cfg]),
   /**
@@ -265,7 +272,11 @@ export const Cloud = {
   state: bind<[], AuthState>("Cloud.State", () => []),
   /** Sync pushes and pulls now, and returns the state afterwards. */
   sync: bind<[], AuthState>("Cloud.Sync", () => []),
-  /** TestServer asks the configured cloud whether it is up and what it can do. */
+  /**
+   * TestServer asks a cloud whether it is up and what it can do, without saving
+   * the address or touching the signed-in session. It uses the same rules as
+   * SaveSettings, then calls GET /healthz.
+   */
   testServer: bind<[string], Health>("Cloud.TestServer", (baseURL: string) => [baseURL]),
 } as const;
 

@@ -29,6 +29,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"strings"
+	stdsync "sync"
 	"time"
 
 	"togo/app/internal/local"
@@ -37,6 +38,10 @@ import (
 
 // Client talks to the cloud.
 type Client struct {
+	// mu guards BaseURL and Token so a request snapshots one pair. A server
+	// change clears the token and publishes the new address under this lock,
+	// which means a token is never sent to a cloud that did not mint it.
+	mu stdsync.Mutex
 	// BaseURL is the cloud's root, such as "https://togo.example.com".
 	BaseURL string
 	// Token authenticates the calls; empty means the device is signed out.
@@ -45,6 +50,67 @@ type Client struct {
 	HTTP *http.Client
 	// UserAgent names the device in the server's logs.
 	UserAgent string
+}
+
+// URL is the configured cloud, or "" when the app is local-only.
+func (c *Client) URL() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.BaseURL
+}
+
+// HasToken reports whether a session token is loaded in memory.
+func (c *Client) HasToken() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return strings.TrimSpace(c.Token) != ""
+}
+
+func (c *Client) setToken(token string) {
+	c.mu.Lock()
+	c.Token = token
+	c.mu.Unlock()
+}
+
+func (c *Client) setBaseURL(base string) {
+	c.mu.Lock()
+	c.BaseURL = base
+	c.mu.Unlock()
+}
+
+// takeToken forgets the in-memory token and returns what it was.
+func (c *Client) takeToken() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	token := c.Token
+	c.Token = ""
+	return token
+}
+
+// creds is one consistent view of the client for a single request.
+type creds struct {
+	baseURL   string
+	token     string
+	userAgent string
+	http      *http.Client
+}
+
+func (c *Client) creds() creds {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	hc := c.HTTP
+	if hc == nil {
+		hc = &http.Client{Timeout: 30 * time.Second}
+	}
+	return creds{
+		baseURL:   strings.TrimRight(c.BaseURL, "/"),
+		token:     c.Token,
+		userAgent: c.UserAgent,
+		http:      hc,
+	}
 }
 
 // Errors the engine reports.
@@ -56,16 +122,10 @@ var (
 	ErrUnauthorized = errors.New("sync: the token was refused")
 )
 
-func (c *Client) client() *http.Client {
-	if c.HTTP != nil {
-		return c.HTTP
-	}
-	return &http.Client{Timeout: 30 * time.Second}
-}
-
 // call sends a JSON request and decodes the answer.
 func (c *Client) call(ctx context.Context, method, path string, body, out any) error {
-	if strings.TrimSpace(c.Token) == "" {
+	cred := c.creds()
+	if strings.TrimSpace(cred.token) == "" {
 		return ErrSignedOut
 	}
 	var reader io.Reader
@@ -76,16 +136,16 @@ func (c *Client) call(ctx context.Context, method, path string, body, out any) e
 		}
 		reader = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.BaseURL, "/")+path, reader)
+	req, err := http.NewRequestWithContext(ctx, method, cred.baseURL+path, reader)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.Token)
-	if c.UserAgent != "" {
-		req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("Authorization", "Bearer "+cred.token)
+	if cred.userAgent != "" {
+		req.Header.Set("User-Agent", cred.userAgent)
 	}
-	res, err := c.client().Do(req)
+	res, err := cred.http.Do(req)
 	if err != nil {
 		return err
 	}
@@ -139,11 +199,12 @@ func (c *Client) Logout(ctx context.Context) error {
 // Health asks whether the cloud is up and what it can do.
 func (c *Client) Health(ctx context.Context) (shared.Health, error) {
 	var health shared.Health
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.BaseURL, "/")+"/healthz", nil)
+	cred := c.creds()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cred.baseURL+"/healthz", nil)
 	if err != nil {
 		return health, err
 	}
-	res, err := c.client().Do(req)
+	res, err := cred.http.Do(req)
 	if err != nil {
 		return health, err
 	}
@@ -163,15 +224,16 @@ func (c *Client) callPublic(ctx context.Context, method, path string, body, out 
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.BaseURL, "/")+path, bytes.NewReader(raw))
+	cred := c.creds()
+	req, err := http.NewRequestWithContext(ctx, method, cred.baseURL+path, bytes.NewReader(raw))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if c.UserAgent != "" {
-		req.Header.Set("User-Agent", c.UserAgent)
+	if cred.userAgent != "" {
+		req.Header.Set("User-Agent", cred.userAgent)
 	}
-	res, err := c.client().Do(req)
+	res, err := cred.http.Do(req)
 	if err != nil {
 		return err
 	}
@@ -200,7 +262,8 @@ func (c *Client) Analyze(ctx context.Context, req shared.AnalyzeRequest) (shared
 // Transcribe uploads a WAV recording and returns what was said.
 func (c *Client) Transcribe(ctx context.Context, wav []byte, language string) (shared.Transcript, error) {
 	var out shared.Transcript
-	if strings.TrimSpace(c.Token) == "" {
+	cred := c.creds()
+	if strings.TrimSpace(cred.token) == "" {
 		return out, ErrSignedOut
 	}
 	var body bytes.Buffer
@@ -221,19 +284,16 @@ func (c *Client) Transcribe(ctx context.Context, wav []byte, language string) (s
 		return out, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		strings.TrimRight(c.BaseURL, "/")+"/api/v1/asr/transcribe", &body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cred.baseURL+"/api/v1/asr/transcribe", &body)
 	if err != nil {
 		return out, err
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	req.Header.Set("Authorization", "Bearer "+c.Token)
-	if c.UserAgent != "" {
-		req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("Authorization", "Bearer "+cred.token)
+	if cred.userAgent != "" {
+		req.Header.Set("User-Agent", cred.userAgent)
 	}
-	// A recording takes longer than a JSON call: give the upload two minutes.
-	hc := c.client()
-	res, err := hc.Do(req)
+	res, err := cred.http.Do(req)
 	if err != nil {
 		return out, err
 	}
@@ -288,12 +348,27 @@ func truncate(s string, n int) string {
 
 // CursorKey and TokenKey are the metadata keys the engine keeps.
 const (
-	CursorKey = "sync.cursor"
-	TokenKey  = "sync.token"
-	EmailKey  = "sync.email"
-	UserIDKey = "sync.userID"
-	ServerKey = "sync.server"
+	CursorKey   = "sync.cursor"
+	TokenKey    = "sync.token"
+	EmailKey    = "sync.email"
+	UserIDKey   = "sync.userID"
+	ServerKey   = "sync.server"
+	LastSyncKey = "sync.lastSync"
 )
+
+// SessionMetaKeys are the entries that belong to one cloud account. They are
+// removed together when the device signs out or points at a different server.
+func SessionMetaKeys() []string {
+	return []string{TokenKey, CursorKey, EmailKey, UserIDKey, LastSyncKey}
+}
+
+// ErrServerChanged means the cloud address changed while a sign-in was in
+// flight. The new session is not stored.
+var ErrServerChanged = errors.New("服务器地址已经变了，请重新登录")
+
+// errStaleSync means a sync started against a cloud the device has since left.
+// Its rows and cursor must not be written.
+var errStaleSync = errors.New("sync: the server changed")
 
 // Engine runs sync for the app: it holds the client and the local database,
 // and the two things the UI needs to know: whether syncing works, and when it
@@ -307,6 +382,12 @@ type Engine struct {
 	// OnState is called when the engine's state changes: "idle", "syncing",
 	// "offline" or "error", with a message for the user.
 	OnState func(state, message string)
+
+	// mu guards generation and switching. Client.BaseURL and Client.Token have
+	// their own lock; this one orders a server change against sync commits.
+	mu         stdsync.Mutex
+	generation uint64
+	switching  bool
 }
 
 // State is what the UI shows about sync.
@@ -327,14 +408,27 @@ type State struct {
 	Pending int `json:"pending"`
 }
 
+// Generation is the count of session changes. Sign-in captures it and refuses
+// to store a token when it has moved, which is how a login that raced a
+// server change is dropped.
+func (e *Engine) Generation() uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.generation
+}
+
 // LoadState reads the engine's state from the database.
 func (e *Engine) LoadState(ctx context.Context) State {
-	state := State{Status: "idle", Server: e.Client.BaseURL}
+	server := ""
+	if e.Client != nil {
+		server = e.Client.URL()
+	}
+	state := State{Status: "idle", Server: server}
 	if token, _ := e.DB.Get(TokenKey); token != "" {
 		state.SignedIn = true
 	}
 	state.Email, _ = e.DB.Get(EmailKey)
-	if raw, _ := e.DB.Get("sync.lastSync"); raw != "" {
+	if raw, _ := e.DB.Get(LastSyncKey); raw != "" {
 		if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
 			state.LastSync = t
 		}
@@ -345,53 +439,142 @@ func (e *Engine) LoadState(ctx context.Context) State {
 	return state
 }
 
+// SwitchServer points the engine at baseURL.
+//
+// When the address is unchanged, apply(false) only needs to store whatever
+// else the caller is saving. When it differs, the in-memory token is set
+// aside first and apply(true) must persist the new address and delete
+// SessionMetaKeys in one transaction. On failure the token is restored and
+// the address stays. On success the new address is published with an empty
+// token, so the old session cannot be presented to the new cloud.
+//
+// Local tasks and memories are left alone, dirty flags included. They are
+// this device's copy. Rows still dirty upload after the next sign-in, the
+// same path as connecting a server for the first time. Rows the previous
+// cloud already accepted stay clean and are not pushed again unless the user
+// edits them. Switching between two servers that both have history can
+// therefore leave both sets in the local database; wiping it would delete
+// work that exists only on this device.
+func (e *Engine) SwitchServer(baseURL string, apply func(changed bool) error) error {
+	if e == nil || e.Client == nil {
+		if apply == nil {
+			return nil
+		}
+		return apply(false)
+	}
+	e.mu.Lock()
+	if e.Client.URL() == baseURL {
+		e.mu.Unlock()
+		if apply == nil {
+			return nil
+		}
+		return apply(false)
+	}
+	token := e.Client.takeToken()
+	e.switching = true
+	e.generation++
+	e.mu.Unlock()
+
+	var err error
+	if apply != nil {
+		err = apply(true)
+	}
+
+	e.mu.Lock()
+	e.switching = false
+	if err != nil {
+		e.Client.setToken(token)
+		e.mu.Unlock()
+		return err
+	}
+	e.Client.setBaseURL(baseURL)
+	e.mu.Unlock()
+	return nil
+}
+
 // Sync pushes the local changes and pulls the cloud's, in that order, so that
 // the pull sees this device's own work already stored and the two do not
 // fight. It returns the number of rows the cloud sent back.
 func (e *Engine) Sync(ctx context.Context) (int, error) {
-	if e.Client == nil || strings.TrimSpace(e.Client.BaseURL) == "" {
+	if e.Client == nil || strings.TrimSpace(e.Client.URL()) == "" {
 		return 0, nil
 	}
-	if e.Client.Token == "" {
-		token, _ := e.DB.Get(TokenKey)
-		if token == "" {
-			return 0, ErrSignedOut
-		}
-		e.Client.Token = token
+	gen, ok := e.prepareToken()
+	if !ok {
+		return 0, ErrSignedOut
 	}
 	e.setState("syncing", "")
 
-	pushed, err := e.push(ctx)
-	if err != nil {
-		if errors.Is(err, ErrUnauthorized) {
-			e.clearSession()
-		}
-		e.setState("error", err.Error())
-		return 0, err
+	if _, err := e.push(ctx, gen); err != nil {
+		return e.failSync(err)
 	}
-
-	pulled, err := e.pull(ctx)
+	pulled, err := e.pull(ctx, gen)
 	if err != nil {
-		if errors.Is(err, ErrUnauthorized) {
-			e.clearSession()
-		}
-		e.setState("error", err.Error())
-		return 0, err
+		return e.failSync(err)
 	}
-
-	_ = e.DB.Set("sync.lastSync", time.Now().UTC().Format(time.RFC3339Nano))
+	if err := e.finishSync(gen); err != nil {
+		return e.failSync(err)
+	}
 	e.setState("idle", "")
 	if pulled > 0 && e.OnChange != nil {
 		e.OnChange()
 	}
-	_ = pushed
 	return pulled, nil
 }
 
+// prepareToken loads the session token when the client has not got one yet.
+// ok is false when there is no token, or a server switch is in progress and
+// the token must not be reloaded from disk onto whatever address is current.
+func (e *Engine) prepareToken() (gen uint64, ok bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.switching || e.Client == nil {
+		return e.generation, false
+	}
+	if !e.Client.HasToken() {
+		token, _ := e.DB.Get(TokenKey)
+		e.Client.setToken(token)
+	}
+	if !e.Client.HasToken() {
+		return e.generation, false
+	}
+	return e.generation, true
+}
+
+func (e *Engine) generationNow() uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.generation
+}
+
+func (e *Engine) failSync(err error) (int, error) {
+	if errors.Is(err, errStaleSync) {
+		e.setState("idle", "")
+		return 0, nil
+	}
+	if errors.Is(err, ErrUnauthorized) {
+		e.clearSession()
+	}
+	e.setState("error", err.Error())
+	return 0, err
+}
+
+func (e *Engine) finishSync(gen uint64) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.generation != gen || e.switching {
+		return errStaleSync
+	}
+	return e.DB.Set(LastSyncKey, time.Now().UTC().Format(time.RFC3339Nano))
+}
+
 // push sends every dirty row, in batches the cloud accepts.
-func (e *Engine) push(ctx context.Context) (int, error) {
+func (e *Engine) push(ctx context.Context, gen uint64) (int, error) {
 	total := 0
 	for {
+		if e.generationNow() != gen {
+			return total, errStaleSync
+		}
 		tasks, err := e.DB.DirtyTasks(ctx, 200)
 		if err != nil {
 			return total, err
@@ -405,39 +588,20 @@ func (e *Engine) push(ctx context.Context) (int, error) {
 		}
 		result, err := e.Client.Push(ctx, tasks, memories)
 		if err != nil {
+			if e.generationNow() != gen {
+				return total, errStaleSync
+			}
 			return total, err
 		}
-		total += result.TasksApplied + result.MemoriesApplied
-
 		// Clear the flag of what the cloud kept. A rejected row stays dirty
 		// until the pull overwrites it with the cloud's newer version, which
 		// PutClean* does without setting the flag again.
-		accepted := make([]string, 0, len(tasks))
-		rejected := make(map[string]struct{}, len(result.TasksRejected))
-		for _, id := range result.TasksRejected {
-			rejected[id] = struct{}{}
-		}
-		for _, task := range tasks {
-			if _, bad := rejected[task.ID]; !bad {
-				accepted = append(accepted, task.ID)
-			}
-		}
-		if err := e.DB.MarkTasksClean(ctx, accepted, result.ServerTime); err != nil {
+		accepted := acceptedIDs(len(tasks), result.TasksRejected, func(i int) string { return tasks[i].ID })
+		acceptedMemories := acceptedIDs(len(memories), result.MemoriesRejected, func(i int) string { return memories[i].ID })
+		if err := e.commitPush(ctx, gen, accepted, acceptedMemories, result.ServerTime); err != nil {
 			return total, err
 		}
-		acceptedMemories := make([]string, 0, len(memories))
-		rejectedMemories := make(map[string]struct{}, len(result.MemoriesRejected))
-		for _, id := range result.MemoriesRejected {
-			rejectedMemories[id] = struct{}{}
-		}
-		for _, m := range memories {
-			if _, bad := rejectedMemories[m.ID]; !bad {
-				acceptedMemories = append(acceptedMemories, m.ID)
-			}
-		}
-		if err := e.DB.MarkMemoriesClean(ctx, acceptedMemories, result.ServerTime); err != nil {
-			return total, err
-		}
+		total += result.TasksApplied + result.MemoriesApplied
 		// Everything was rejected, which means the cloud has newer versions:
 		// stop pushing and let the pull bring them.
 		if len(accepted) == 0 && len(acceptedMemories) == 0 {
@@ -446,8 +610,37 @@ func (e *Engine) push(ctx context.Context) (int, error) {
 	}
 }
 
+func acceptedIDs(n int, rejected []string, idAt func(int) string) []string {
+	bad := make(map[string]struct{}, len(rejected))
+	for _, id := range rejected {
+		bad[id] = struct{}{}
+	}
+	out := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		id := idAt(i)
+		if _, skip := bad[id]; !skip {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// commitPush clears dirty flags only while this sync is still current. A
+// server change in between leaves the rows dirty for the next sign-in.
+func (e *Engine) commitPush(ctx context.Context, gen uint64, taskIDs, memoryIDs []string, at time.Time) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.generation != gen || e.switching {
+		return errStaleSync
+	}
+	if err := e.DB.MarkTasksClean(ctx, taskIDs, at); err != nil {
+		return err
+	}
+	return e.DB.MarkMemoriesClean(ctx, memoryIDs, at)
+}
+
 // pull downloads the cloud's changes page by page.
-func (e *Engine) pull(ctx context.Context) (int, error) {
+func (e *Engine) pull(ctx context.Context, gen uint64) (int, error) {
 	var since time.Time
 	if raw, _ := e.DB.Get(CursorKey); raw != "" {
 		if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
@@ -456,26 +649,22 @@ func (e *Engine) pull(ctx context.Context) (int, error) {
 	}
 	total := 0
 	for pages := 0; pages < 50; pages++ {
+		if e.generationNow() != gen {
+			return total, errStaleSync
+		}
 		snap, err := e.Client.Pull(ctx, since, 500)
+		if err != nil {
+			if e.generationNow() != gen {
+				return total, errStaleSync
+			}
+			return total, err
+		}
+		n, err := e.commitPull(ctx, gen, snap)
 		if err != nil {
 			return total, err
 		}
-		for _, task := range snap.Tasks {
-			if err := e.DB.PutCleanTask(ctx, task); err != nil {
-				return total, err
-			}
-			total++
-		}
-		for _, memory := range snap.Memories {
-			if err := e.DB.PutCleanMemory(ctx, memory); err != nil {
-				return total, err
-			}
-			total++
-		}
+		total += n
 		since = snap.ServerTime
-		if err := e.DB.Set(CursorKey, since.UTC().Format(time.RFC3339Nano)); err != nil {
-			return total, err
-		}
 		if !snap.MoreTasks && !snap.MoreMemories {
 			break
 		}
@@ -483,8 +672,55 @@ func (e *Engine) pull(ctx context.Context) (int, error) {
 	return total, nil
 }
 
+// commitPull writes one page only when this sync is still the current one.
+func (e *Engine) commitPull(ctx context.Context, gen uint64, snap shared.Snapshot) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.generation != gen || e.switching {
+		return 0, errStaleSync
+	}
+	n := 0
+	for _, task := range snap.Tasks {
+		if err := e.DB.PutCleanTask(ctx, task); err != nil {
+			return n, err
+		}
+		n++
+	}
+	for _, memory := range snap.Memories {
+		if err := e.DB.PutCleanMemory(ctx, memory); err != nil {
+			return n, err
+		}
+		n++
+	}
+	if err := e.DB.Set(CursorKey, snap.ServerTime.UTC().Format(time.RFC3339Nano)); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
 // SignIn stores a session the UI obtained from the cloud.
 func (e *Engine) SignIn(session shared.Session) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.switching {
+		return ErrServerChanged
+	}
+	return e.storeSessionLocked(session)
+}
+
+// SignInOn stores a session only when the cloud address is still the one the
+// sign-in started against. A server change in between returns ErrServerChanged
+// and keeps the token out of the database.
+func (e *Engine) SignInOn(session shared.Session, gen uint64, baseURL string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.Client == nil || e.switching || e.generation != gen || e.Client.URL() != baseURL {
+		return ErrServerChanged
+	}
+	return e.storeSessionLocked(session)
+}
+
+func (e *Engine) storeSessionLocked(session shared.Session) error {
 	if err := e.DB.Set(TokenKey, session.Token); err != nil {
 		return err
 	}
@@ -497,13 +733,16 @@ func (e *Engine) SignIn(session shared.Session) error {
 	// A different account starts from the beginning: the previous cursor
 	// belongs to someone else's data.
 	_ = e.DB.Delete(CursorKey)
-	e.Client.Token = session.Token
+	if e.Client != nil {
+		e.Client.setToken(session.Token)
+	}
+	e.generation++
 	return nil
 }
 
 // SignOut forgets the session on this device.
 func (e *Engine) SignOut(ctx context.Context) error {
-	if e.Client != nil && e.Client.Token != "" {
+	if e.Client != nil && e.Client.HasToken() {
 		_ = e.Client.Logout(ctx)
 	}
 	e.clearSession()
@@ -516,12 +755,18 @@ func (e *Engine) SignOut(ctx context.Context) error {
 // clearSession forgets the token, cursor and account of a device the cloud no
 // longer trusts.
 func (e *Engine) clearSession() {
-	_ = e.DB.Delete(TokenKey)
-	_ = e.DB.Delete(CursorKey)
-	_ = e.DB.Delete(EmailKey)
-	_ = e.DB.Delete(UserIDKey)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.dropSession()
+	e.generation++
+}
+
+func (e *Engine) dropSession() {
+	for _, key := range SessionMetaKeys() {
+		_ = e.DB.Delete(key)
+	}
 	if e.Client != nil {
-		e.Client.Token = ""
+		e.Client.setToken("")
 	}
 }
 

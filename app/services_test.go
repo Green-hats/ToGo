@@ -6,11 +6,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	syncpkg "togo/app/internal/sync"
 	"togo/shared"
 )
 
@@ -240,6 +244,196 @@ func findTask(t *testing.T, s *Store, id string) TaskView {
 	}
 	t.Fatalf("task %q not found", id)
 	return TaskView{}
+}
+
+func TestNormalizeServerURL(t *testing.T) {
+	cases := []struct {
+		in, out string
+		bad     bool
+	}{
+		{in: "", out: ""},
+		{in: "   ", out: ""},
+		{in: "togo.example.com", out: "https://togo.example.com"},
+		{in: "  HTTPS://Togo.Example.com/api/  ", out: "https://togo.example.com/api"},
+		{in: "http://127.0.0.1:8080/", out: "http://127.0.0.1:8080"},
+		{in: "https://example.com/togo/", out: "https://example.com/togo"},
+		{in: "localhost:8080", out: "https://localhost:8080"},
+		{in: "ftp://example.com", bad: true},
+		{in: "http://", bad: true},
+		{in: "https://", bad: true},
+		{in: "javascript:alert(1)", bad: true},
+		{in: "https://user:pass@example.com", bad: true},
+		{in: "not a url", bad: true},
+		{in: "https://example.com/my server", bad: true},
+	}
+	for _, tc := range cases {
+		got, err := normalizeServerURL(tc.in)
+		if tc.bad {
+			if err == nil {
+				t.Errorf("%q: expected an error, got %q", tc.in, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%q: %v", tc.in, err)
+			continue
+		}
+		if got != tc.out {
+			t.Errorf("%q: got %q, want %q", tc.in, got, tc.out)
+		}
+	}
+}
+
+func TestChangingServerSignsOutAndKeepsLocalWork(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	if _, err := s.SaveSettings(Settings{Server: "https://a.example", SyncSeconds: 60, Locale: "zh-Hans"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.eng.SignIn(shared.Session{Token: "secret", User: shared.Account{ID: "u1", Email: "a@a.example"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Set(syncpkg.CursorKey, "2026-01-01T00:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Set(syncpkg.LastSyncKey, "2026-01-02T00:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create(ctx, TaskInput{Title: "还没上传"}); err != nil {
+		t.Fatal(err)
+	}
+	cleanAt := time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)
+	if err := s.db.PutCleanTask(ctx, shared.Task{
+		ID: "clean", Title: "已同步", Status: shared.StatusOpen, CreatedAt: cleanAt, UpdatedAt: cleanAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A trailing slash is the same cloud, so the session stays.
+	if _, err := s.SaveSettings(Settings{Server: "https://a.example/", SyncSeconds: 60, Locale: "zh-Hans"}); err != nil {
+		t.Fatal(err)
+	}
+	if !s.SignedIn() {
+		t.Fatal("a trailing slash must not sign the device out")
+	}
+	if cursor, _ := s.db.Get(syncpkg.CursorKey); cursor == "" {
+		t.Fatal("cursor was cleared for an unchanged server")
+	}
+
+	cfg, err := s.SaveSettings(Settings{Server: "b.example", SyncSeconds: 30, Locale: "zh-Hans"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server != "https://b.example" {
+		t.Fatalf("server = %q", cfg.Server)
+	}
+	if s.SignedIn() {
+		t.Fatal("still signed in after switching servers")
+	}
+	if s.eng.Client.URL() != "https://b.example" {
+		t.Fatalf("client url = %q", s.eng.Client.URL())
+	}
+	if s.eng.Client.HasToken() {
+		t.Fatal("in-memory token still set")
+	}
+	for _, key := range syncpkg.SessionMetaKeys() {
+		if value, _ := s.db.Get(key); value != "" {
+			t.Fatalf("%s = %q, session data survived the switch", key, value)
+		}
+	}
+	dirty, err := s.db.DirtyTasks(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dirty) != 1 || dirty[0].Title != "还没上传" {
+		t.Fatalf("dirty = %+v", dirty)
+	}
+	got, err := s.db.Task(ctx, "clean")
+	if err != nil || got.Title != "已同步" {
+		t.Fatalf("clean task = %+v, %v", got, err)
+	}
+	for _, task := range dirty {
+		if task.ID == "clean" {
+			t.Fatal("a clean row was queued for the new server")
+		}
+	}
+
+	// Saving the same address again keeps the new session.
+	if err := s.eng.SignIn(shared.Session{Token: "new", User: shared.Account{ID: "u2", Email: "b@b.example"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SaveSettings(Settings{Server: "https://b.example", SyncSeconds: 30, Locale: "zh-Hans"}); err != nil {
+		t.Fatal(err)
+	}
+	if !s.SignedIn() {
+		t.Fatal("saving the same server signed the device out")
+	}
+	if email, _ := s.db.Get(syncpkg.EmailKey); email != "b@b.example" {
+		t.Fatalf("email = %q", email)
+	}
+
+	if _, err := s.SaveSettings(Settings{Server: "ftp://evil.example", SyncSeconds: 30, Locale: "zh-Hans"}); err == nil {
+		t.Fatal("expected a rejected address")
+	}
+	if got := s.GetSettings().Server; got != "https://b.example" {
+		t.Fatalf("server after reject = %q", got)
+	}
+	if !s.SignedIn() {
+		t.Fatal("an invalid address signed the device out")
+	}
+}
+
+func TestSignInIgnoredAfterServerSwitch(t *testing.T) {
+	s := newTestStore(t)
+	if _, err := s.SaveSettings(Settings{Server: "https://a.example", Locale: "zh-Hans"}); err != nil {
+		t.Fatal(err)
+	}
+	base := s.eng.Client.URL()
+	gen := s.eng.Generation()
+	if _, err := s.SaveSettings(Settings{Server: "https://b.example", Locale: "zh-Hans"}); err != nil {
+		t.Fatal(err)
+	}
+	err := s.eng.SignInOn(shared.Session{
+		Token: "late", User: shared.Account{ID: "u", Email: "a@a.example"},
+	}, gen, base)
+	if !errors.Is(err, syncpkg.ErrServerChanged) {
+		t.Fatalf("err = %v", err)
+	}
+	if s.SignedIn() {
+		t.Fatal("a sign-in that raced the switch was stored")
+	}
+	if s.eng.Client.URL() != "https://b.example" {
+		t.Fatalf("url = %q", s.eng.Client.URL())
+	}
+}
+
+func TestTestServerUsesHealth(t *testing.T) {
+	var gotPath string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(shared.Health{OK: true, Version: "9", AI: true, ASR: false, Time: time.Now().UTC()})
+	}))
+	defer api.Close()
+
+	s := newTestStore(t)
+	cloud := &Cloud{store: s}
+	health, err := cloud.TestServer(context.Background(), api.URL+"/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/healthz" {
+		t.Fatalf("path = %q", gotPath)
+	}
+	if !health.OK || health.Version != "9" || !health.AI || health.ASR {
+		t.Fatalf("health = %+v", health)
+	}
+	if _, err := cloud.TestServer(context.Background(), "   "); err == nil {
+		t.Fatal("an empty address should fail")
+	}
+	if _, err := cloud.TestServer(context.Background(), "ftp://nope.example"); err == nil {
+		t.Fatal("ftp should fail before any request")
+	}
 }
 
 func TestMain(m *testing.M) {

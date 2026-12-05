@@ -29,13 +29,12 @@ func (s *Store) Online() bool {
 
 // SignedIn reports whether the device holds a token for the configured cloud.
 func (s *Store) SignedIn() bool {
-	if s.eng == nil || s.eng.Client == nil || s.eng.Client.BaseURL == "" {
+	if s.eng == nil || s.eng.Client == nil || s.eng.Client.URL() == "" {
 		return false
 	}
 	token, err := s.db.Get(syncpkg.TokenKey)
 	return err == nil && token != ""
 }
-
 
 // mustContext is a background context, for calls from a menu, a timer or a
 // goroutine, none of which have a caller's context to honour.
