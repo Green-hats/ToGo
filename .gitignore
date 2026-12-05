@@ -1,0 +1,16 @@
+# Go
+/.devhome/
+bin/
+*.db
+*.db-shm
+*.db-wal
+
+# The app
+/app/node_modules/
+/app/dist/
+/app/.mygo/
+/app/build/
+/app/.devdata/
+
+# Development scratch
+/.ref/
