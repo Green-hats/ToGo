@@ -106,8 +106,20 @@
           <legend>服务器</legend>
           <label>
             地址
-            <input id="setting-server" type="url" placeholder="https://togo.example.com" />
+            <input
+              id="setting-server"
+              type="text"
+              inputmode="url"
+              spellcheck="false"
+              autocapitalize="off"
+              autocomplete="url"
+              placeholder="https://togo.example.com"
+            />
           </label>
+          <p class="muted small">
+            留空表示只用这台电脑。没写 http(s) 时按 https 保存，末尾的斜杠会去掉。
+            换一个地址会退出当前账号并从头同步；这台电脑上的任务不会删除，还没上传的修改会在登录新服务器后上传。
+          </p>
           <div class="row">
             <button type="button" class="ghost" id="test-server">测试连接</button>
             <span class="muted" id="server-status"></span>

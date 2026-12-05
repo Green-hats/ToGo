@@ -131,6 +131,29 @@ func (d *DB) Delete(key string) error {
 	return err
 }
 
+// ReplaceMeta upserts and deletes metadata keys in one transaction, so a
+// server change cannot store a new address and still leave the previous
+// account's token on disk.
+func (d *DB) ReplaceMeta(upserts map[string]string, deletes []string) error {
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for key, value := range upserts {
+		if _, err := tx.Exec(`INSERT INTO meta (key, value) VALUES (?, ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value); err != nil {
+			return err
+		}
+	}
+	for _, key := range deletes {
+		if _, err := tx.Exec(`DELETE FROM meta WHERE key = ?`, key); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // ---- Tasks ----
 
 func millis(t time.Time) int64 {

@@ -750,10 +750,19 @@ async function saveSettings() {
     defaultList: ($("#setting-list") as HTMLInputElement).value.trim(),
     reminderMinutes: Number(($("#setting-remind") as HTMLInputElement).value || 0),
   };
+  const previous = state.settings.server ?? "";
+  const wasSignedIn = state.auth.signedIn;
   try {
     state.settings = await Store.saveSettings(next);
+    ($("#setting-server") as HTMLInputElement).value = state.settings.server ?? "";
     await refreshAuth();
-    toast("设置已保存");
+    renderAccount();
+    ($("#settings") as HTMLDialogElement).close();
+    if (wasSignedIn && (state.settings.server ?? "") !== previous) {
+      toast("已更换服务器并退出登录。本地任务还在，登录新服务器后会上传还没同步的修改。");
+    } else {
+      toast("设置已保存");
+    }
   } catch (err) {
     fail(err);
   }
@@ -913,14 +922,17 @@ function wire() {
   $("#sync-button").addEventListener("click", () => void doSync());
   $("#settings-button").addEventListener("click", () => openSettings());
   $("#close-settings").addEventListener("click", () => ($("#settings") as HTMLDialogElement).close());
-  $("#settings-form").addEventListener("submit", () => void saveSettings());
+  $("#settings-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    void saveSettings();
+  });
   $("#test-server").addEventListener("click", async () => {
     const base = ($("#setting-server") as HTMLInputElement).value.trim();
     const status = $("#server-status");
     status.textContent = "连接中…";
     try {
       const health = await Cloud.testServer(base);
-      status.textContent = `${base} · 版本 ${health.version} · AI ${
+      status.textContent = `已连通 · 版本 ${health.version} · AI ${
         health.ai ? "可用" : "未配置"
       } · 语音 ${health.asr ? "可用" : "未配置"}`;
     } catch (err) {

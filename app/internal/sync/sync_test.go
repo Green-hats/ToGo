@@ -261,3 +261,76 @@ func TestSignOutClearsSession(t *testing.T) {
 		t.Fatalf("OnChange ran %d times", changes)
 	}
 }
+
+func TestSyncDropsResultsAfterServerSwitch(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/sync/pull", func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		writeJSON(w, shared.Snapshot{
+			ServerTime: time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC),
+			Tasks: []shared.Task{{
+				ID: "from-a", Title: "来自旧服务器", Status: shared.StatusOpen,
+				CreatedAt: time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC),
+				UpdatedAt: time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC),
+			}},
+		})
+	})
+	api := httptest.NewServer(mux)
+	defer api.Close()
+
+	db, err := local.Open(filepath.Join(t.TempDir(), "app.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	engine := &Engine{DB: db, Client: &Client{BaseURL: api.URL, Token: "token"}}
+	if err := db.Set(TokenKey, "token"); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		_, syncErr := engine.Sync(ctx)
+		errCh <- syncErr
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("sync never reached pull")
+	}
+	if err := engine.SwitchServer("https://b.example", func(changed bool) error {
+		if !changed {
+			t.Fatal("expected the address to change")
+		}
+		for _, key := range SessionMetaKeys() {
+			if err := db.Delete(key); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Task(context.Background(), "from-a"); err == nil {
+		t.Fatal("a row from the old server was applied after the switch")
+	}
+	if cursor, _ := db.Get(CursorKey); cursor != "" {
+		t.Fatalf("cursor = %q", cursor)
+	}
+	if engine.Client.URL() != "https://b.example" {
+		t.Fatalf("url = %q", engine.Client.URL())
+	}
+	if engine.Client.HasToken() {
+		t.Fatal("token survived the switch")
+	}
+}
