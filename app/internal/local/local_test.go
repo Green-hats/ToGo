@@ -86,12 +86,13 @@ func TestCleanWriteDoesNotResurrectOlderRow(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 
-	// A local edit newer than the cloud's.
+	// A local create the cloud has not accepted yet. A pull must not erase it,
+	// whatever the two clocks say.
 	local := shared.Task{ID: "a", Title: "本地新标题", CreatedAt: now, UpdatedAt: now.Add(time.Hour)}
 	if err := db.PutTask(ctx, local); err != nil {
 		t.Fatal(err)
 	}
-	cloudTask := shared.Task{ID: "a", Title: "云端旧标题", CreatedAt: now, UpdatedAt: now}
+	cloudTask := shared.Task{ID: "a", Title: "云端旧标题", CreatedAt: now, UpdatedAt: now, Rev: 1}
 	if err := db.PutCleanTask(ctx, cloudTask); err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +112,10 @@ func TestCleanWriteAdoptsNewerRow(t *testing.T) {
 	if err := db.PutTask(ctx, shared.Task{ID: "a", Title: "旧", CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatal(err)
 	}
-	newer := shared.Task{ID: "a", Title: "云端的更新", CreatedAt: now, UpdatedAt: now.Add(time.Hour)}
+	if err := db.MarkTasksClean(ctx, []string{"a"}, now); err != nil {
+		t.Fatal(err)
+	}
+	newer := shared.Task{ID: "a", Title: "云端的更新", CreatedAt: now, UpdatedAt: now.Add(time.Hour), Rev: 2}
 	if err := db.PutCleanTask(ctx, newer); err != nil {
 		t.Fatal(err)
 	}

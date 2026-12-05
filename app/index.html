@@ -6,172 +6,196 @@
     <title>ToGo</title>
     <link rel="stylesheet" href="./src/style.css" />
   </head>
-  <body>
-    <header class="titlebar" id="titlebar">
-      <div class="titlebar__left">
-        <span class="brand">ToGo</span>
-      </div>
-      <nav class="views" id="views" role="tablist" aria-label="视图">
-        <button role="tab" data-view="list" aria-selected="true">清单</button>
-        <button role="tab" data-view="board" aria-selected="false">看板</button>
-        <button role="tab" data-view="memory" aria-selected="false">记忆</button>
-      </nav>
-      <div class="titlebar__right">
-        <button class="icon-button" id="sync-button" title="立即同步（⌘R）" aria-label="立即同步">
-          <span class="sync-dot" id="sync-dot" aria-hidden="true"></span>
-          <span id="sync-label">未同步</span>
-        </button>
-        <button class="icon-button" id="settings-button" title="设置（⌘,）" aria-label="设置">设置</button>
-      </div>
-    </header>
+  <body data-screen="boot">
+    <div class="boot" id="boot">ToGo</div>
 
-    <main class="app">
-      <!-- Composer: typing or dictating a task -->
-      <section class="composer" aria-label="新建任务">
-        <form id="composer-form" class="composer__form" autocomplete="off">
+    <main class="gate" id="gate">
+      <form id="login-form" class="gate__card" autocomplete="on">
+        <h1 class="gate__title">ToGo</h1>
+        <p class="gate__lead">登录你的服务器。</p>
+
+        <label class="field">
+          <span class="field__label" id="login-server-label">服务器地址</span>
           <input
-            id="composer-input"
-            class="composer__input"
+            id="login-server"
             type="text"
-            placeholder="说点什么，比如「明天下午三点跟张总开会 #工作」"
-            aria-label="任务内容"
-            autofocus
+            inputmode="url"
+            spellcheck="false"
+            autocapitalize="off"
+            autocomplete="off"
+            aria-describedby="login-server-help"
           />
-          <button type="button" class="mic" id="mic-button" title="按住说话（⌘⇧D）" aria-label="语音输入">
-            <svg viewBox="0 0 24 24" aria-hidden="true" width="18" height="18">
-              <path
-                d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zm-7 9a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12h-2a5 5 0 0 1-10 0H5z"
-                fill="currentColor"
-              />
-            </svg>
-          </button>
-          <button type="submit" class="primary" id="composer-submit" title="添加（↵）">添加</button>
-        </form>
-        <p class="composer__hint" id="composer-hint">
-          直接写一句话就好：AI 会补齐时间、优先级和标签；按 ⌘⇧D 或点麦克风可以说话。
-        </p>
-      </section>
+        </label>
+        <p class="field__help" id="login-server-help">还没有填写。这里要你自己的服务器，不是示例。</p>
 
-      <!-- Drafts the AI understood, waiting for confirmation -->
-      <section class="drafts" id="drafts" hidden aria-live="polite" aria-label="AI 解析结果"></section>
+        <label class="field">
+          <span class="field__label">邮箱</span>
+          <input id="login-email" type="email" autocomplete="username" />
+        </label>
+        <label class="field">
+          <span class="field__label">密码</span>
+          <input id="login-password" type="password" autocomplete="current-password" />
+        </label>
 
-      <!-- List view -->
-      <section class="view" id="view-list" role="tabpanel">
-        <div class="toolbar">
-          <div class="filters" id="filters" role="group" aria-label="过滤"></div>
-          <input class="search" id="search" type="search" placeholder="搜索任务" aria-label="搜索任务" />
+        <p class="form-error" id="login-error" role="alert" hidden></p>
+
+        <div class="gate__actions">
+          <button type="submit" class="btn btn--filled" id="login-submit">登录</button>
+          <button type="button" class="btn btn--text" id="login-register">注册</button>
         </div>
-        <div class="list" id="list"></div>
-        <p class="empty" id="empty" hidden>
-          还没有任务。上面写一句，或者按麦克风说出来。
-        </p>
-      </section>
-
-      <!-- Board view -->
-      <section class="view" id="view-board" role="tabpanel" hidden>
-        <div class="board" id="board"></div>
-      </section>
-
-      <!-- Memory view -->
-      <section class="view" id="view-memory" role="tabpanel" hidden>
-        <div class="memory">
-          <div class="memory__intro">
-            <h2>云端记忆</h2>
-            <p class="muted">
-              AI 每次帮你写任务时都会读这里的记忆。你说过的偏好、约定和身份，会跟着任务一起同步到每台设备。
-            </p>
-          </div>
-          <form class="memory__form" id="memory-form" autocomplete="off">
-            <select id="memory-kind" aria-label="记忆类型">
-              <option value="preference">偏好</option>
-              <option value="instruction">约定</option>
-              <option value="fact">事实</option>
-              <option value="summary">摘要</option>
-            </select>
-            <input id="memory-text" type="text" placeholder="比如：任务默认上午十点提醒" aria-label="记忆内容" />
-            <input id="memory-tags" type="text" placeholder="标签，用逗号分隔" aria-label="标签" />
-            <button type="submit" class="primary">记住</button>
-          </form>
-          <ul class="memory__list" id="memory-list"></ul>
-        </div>
-      </section>
+      </form>
     </main>
 
-    <!-- Settings dialog -->
-    <dialog id="settings" class="dialog">
-      <form method="dialog" class="dialog__body" id="settings-form">
-        <h2>设置</h2>
+    <div class="shell" id="shell">
+      <header class="topbar" id="titlebar">
+        <span class="brand">ToGo</span>
+        <button type="button" class="sync" id="sync-button" aria-label="同步">
+          <span class="sync__dot" id="sync-dot" data-state="idle" aria-hidden="true"></span>
+          <span id="sync-label">已同步</span>
+        </button>
+      </header>
 
-        <fieldset>
-          <legend>服务器</legend>
-          <label>
-            地址
-            <input id="setting-server" type="url" placeholder="https://togo.example.com" />
-          </label>
-          <div class="row">
-            <button type="button" class="ghost" id="test-server">测试连接</button>
-            <span class="muted" id="server-status"></span>
+      <div class="column">
+        <section class="composer" aria-label="添加任务">
+          <form id="composer-form" class="composer__form" autocomplete="off">
+            <input
+              id="composer-input"
+              class="composer__input"
+              type="text"
+              aria-label="任务"
+              placeholder="写一句，比如明天下午三点开会"
+            />
+            <button type="button" class="icon-btn" id="mic-button" aria-label="语音" aria-pressed="false" disabled>
+              <span data-icon="mic" data-icon-size="22"></span>
+            </button>
+            <button type="submit" class="btn btn--filled" id="composer-submit">添加</button>
+          </form>
+
+          <div class="record" id="record-bar" hidden>
+            <span class="record__dot" aria-hidden="true"></span>
+            <span id="record-time">0:00</span>
+            <span class="levels" id="record-levels" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+            <span class="record__label" id="record-label">正在录音</span>
+            <button type="button" class="btn btn--text" id="record-cancel">取消</button>
+            <button type="button" class="btn btn--filled" id="record-stop">完成</button>
           </div>
-        </fieldset>
 
-        <fieldset id="account-fieldset">
-          <legend>账号</legend>
-          <div id="signed-in" hidden>
-            <p>
-              已登录：<strong id="account-email"></strong>
-            </p>
-            <div class="row">
-              <button type="button" class="ghost" id="sync-now">立即同步</button>
-              <button type="button" class="ghost danger" id="logout">退出登录</button>
+          <div class="transcribe" id="transcribe-bar" hidden>
+            <div class="linear" role="progressbar" aria-label="正在处理">
+              <div class="linear__bar"></div>
             </div>
+            <p id="transcribe-label">正在处理…</p>
           </div>
-          <div id="signed-out">
-            <label>
-              邮箱
-              <input id="auth-email" type="email" autocomplete="username" />
-            </label>
-            <label>
-              密码
-              <input id="auth-password" type="password" autocomplete="current-password" />
-            </label>
-            <label>
-              昵称（注册时可填）
-              <input id="auth-name" type="text" autocomplete="nickname" />
-            </label>
-            <div class="row">
-              <button type="button" class="primary" id="login">登录</button>
-              <button type="button" class="ghost" id="register">注册</button>
-            </div>
+
+          <p class="composer__hint" id="composer-hint"></p>
+        </section>
+
+        <section class="drafts" id="drafts" hidden aria-live="polite" aria-label="确认任务"></section>
+
+        <div class="state" id="async-state" hidden></div>
+        <div class="list" id="list" role="list" aria-label="任务"></div>
+      </div>
+
+      <div class="account">
+        <div class="menu" id="account-menu" role="menu" hidden>
+          <div class="menu__row">
+            <button type="button" class="menu__item" id="telegram-connect" role="menuitem">连接 Telegram</button>
+            <p class="menu__status" id="telegram-status"></p>
           </div>
-          <p class="muted small">
-            不登录也能用：任务只存在这台电脑上，AI 会用本机规则解析。登录后才会同步，并使用云端的模型和语音识别。
-          </p>
-        </fieldset>
-
-        <fieldset>
-          <legend>同步</legend>
-          <label>
-            自动同步间隔（秒，0 表示关闭）
-            <input id="setting-sync" type="number" min="0" max="3600" step="15" />
-          </label>
-          <label>
-            新任务的默认清单
-            <input id="setting-list" type="text" placeholder="留空表示不归类" />
-          </label>
-          <label>
-            默认提醒提前（分钟）
-            <input id="setting-remind" type="number" min="0" max="1440" step="5" />
-          </label>
-        </fieldset>
-
-        <div class="row dialog__actions">
-          <button type="button" class="ghost" id="close-settings">关闭</button>
-          <button type="submit" class="primary" value="save">保存</button>
+          <button type="button" class="menu__item" id="logout" role="menuitem">退出登录</button>
         </div>
+        <button
+          type="button"
+          class="account__btn"
+          id="account-button"
+          aria-haspopup="menu"
+          aria-expanded="false"
+          aria-controls="account-menu"
+        >
+          <span class="avatar" id="account-avatar" aria-hidden="true"></span>
+          <span class="account__email" id="account-email"></span>
+        </button>
+      </div>
+    </div>
+
+    <dialog id="edit" class="dialog" aria-labelledby="edit-title-label">
+      <form id="edit-form" class="dialog__sheet">
+        <header class="dialog__header">
+          <h2 id="edit-title-label">编辑</h2>
+          <button type="button" class="icon-btn" id="edit-close" aria-label="关闭">
+            <span data-icon="close" data-icon-size="20"></span>
+          </button>
+        </header>
+        <div class="dialog__scroll">
+          <label class="field">
+            <span class="field__label">标题</span>
+            <input id="edit-title" type="text" />
+          </label>
+          <label class="field">
+            <span class="field__label">备注</span>
+            <textarea id="edit-notes" rows="2"></textarea>
+          </label>
+          <div class="field-row">
+            <label class="field">
+              <span class="field__label">日期</span>
+              <input id="edit-date" type="text" inputmode="numeric" placeholder="年-月-日" autocomplete="off" spellcheck="false" />
+            </label>
+            <label class="field">
+              <span class="field__label">时间</span>
+              <input id="edit-time" type="text" inputmode="numeric" placeholder="时:分" maxlength="5" autocomplete="off" spellcheck="false" />
+            </label>
+          </div>
+          <p class="due-preview" id="edit-preview"></p>
+          <div class="field-row">
+            <label class="field">
+              <span class="field__label">提醒日期</span>
+              <input id="edit-remind-date" type="text" inputmode="numeric" placeholder="年-月-日" autocomplete="off" spellcheck="false" />
+            </label>
+            <label class="field">
+              <span class="field__label">提醒时间</span>
+              <input id="edit-remind-time" type="text" inputmode="numeric" placeholder="时:分" maxlength="5" autocomplete="off" spellcheck="false" />
+            </label>
+          </div>
+          <p class="due-preview" id="edit-remind-preview"></p>
+          <label class="field">
+            <span class="field__label">重复</span>
+            <select id="edit-repeat">
+              <option value="">不重复</option>
+              <option value="daily">每天</option>
+              <option value="weekly">每周</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="field__label">优先级</span>
+            <select id="edit-priority">
+              <option value="0">无</option>
+              <option value="1">低</option>
+              <option value="2">中</option>
+              <option value="3">高</option>
+            </select>
+          </label>
+          <div class="field-row">
+            <label class="field">
+              <span class="field__label">清单</span>
+              <input id="edit-list" type="text" autocomplete="off" />
+            </label>
+            <label class="field">
+              <span class="field__label">标签</span>
+              <input id="edit-tags" type="text" autocomplete="off" />
+            </label>
+          </div>
+        </div>
+        <footer class="dialog__actions">
+          <button type="button" class="btn btn--text" id="edit-cancel">取消</button>
+          <button type="submit" class="btn btn--filled" id="edit-save">保存</button>
+        </footer>
       </form>
     </dialog>
 
-    <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+    <div class="snackbar" id="snackbar" role="status" aria-live="polite" hidden>
+      <span id="snackbar-text"></span>
+      <button type="button" class="snackbar__action" id="snackbar-action" hidden>撤销</button>
+    </div>
 
     <script type="module" src="./src/main.ts"></script>
   </body>

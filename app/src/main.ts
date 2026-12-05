@@ -1,7 +1,24 @@
-// The app's page: it renders the list the Go side owns, and calls the Go
-// services for everything that writes or talks to the network.
+// ToGo's page: a login gate, then one list.
+//
+// Memories still travel with a confirmed draft into the local store, and from
+// there into sync. Nothing on this page names them.
 
-import { Channel, isCallError } from "mygo-runtime";
+import { Channel } from "mygo-runtime";
+import { fillIcons, icon } from "./icons";
+import { Recorder, toBase64 } from "./recorder";
+import { forceTheme, watchSystemTheme } from "./theme";
+import {
+  composerHint,
+  dueFromFields,
+  duePreview,
+  escapeHTML,
+  fieldsFromDue,
+  formatDueLabel,
+  humanize,
+  remindPreview,
+  voiceAriaShortcut,
+  voiceShortcut,
+} from "./text";
 import {
   Cloud,
   Store,
@@ -11,15 +28,11 @@ import {
   type AuthState,
   type Draft,
   type MemoryCandidate,
-  type MemoryInput,
-  type MemoryView,
+  type TelegramStatus,
   type Settings,
   type TaskInput,
   type TaskView,
 } from "./mygo";
-import { Recorder, toBase64 } from "./recorder";
-
-// ---- Small helpers ----
 
 const $ = <T extends HTMLElement>(selector: string): T => {
   const element = document.querySelector<T>(selector);
@@ -27,379 +40,442 @@ const $ = <T extends HTMLElement>(selector: string): T => {
   return element;
 };
 
-const escapeHTML = (text: string): string =>
-  text.replace(
-    /[&<>"']/g,
-    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] ?? c,
-  );
+const PRIORITY = ["无", "低", "中", "高"] as const;
 
-const STATUSES = ["open", "doing", "done", "archived"] as const;
-type Status = (typeof STATUSES)[number];
-const STATUS_LABEL: Record<string, string> = {
-  open: "待办",
-  doing: "进行中",
-  done: "已完成",
-  archived: "归档",
-};
-const PRIORITIES = [0, 1, 2, 3] as const;
-const PRIORITY_LABEL: Record<number, string> = { 0: "无", 1: "低", 2: "中", 3: "高" };
-const KIND_LABEL: Record<string, string> = {
-  preference: "偏好",
-  instruction: "约定",
-  fact: "事实",
-  summary: "摘要",
-};
-
-type Filter = "all" | "open" | "doing" | "done";
-type ViewName = "list" | "board" | "memory";
-
-// ---- State ----
+type Phase = "loading" | "ready" | "error";
+type ComposerMode = "idle" | "requesting" | "recording" | "transcribing" | "parsing";
 
 interface State {
   tasks: TaskView[];
-  memories: MemoryView[];
   settings: Settings;
   auth: AuthState;
-  filter: Filter;
-  search: string;
-  view: ViewName;
+  phase: Phase;
+  listError: string;
   canVoice: boolean;
   syncState: string;
-  syncMessage: string;
+  composer: ComposerMode;
 }
 
 const state: State = {
   tasks: [],
-  memories: [],
-  settings: {
-    server: "",
-    syncSeconds: 60,
-    defaultList: "",
-    reminderMinutes: 0,
-    locale: "zh-Hans",
-  },
-  auth: {
-    signedIn: false,
-    status: "idle",
-    pending: 0,
-    ai: false,
-    asr: false,
-  },
-  filter: "all",
-  search: "",
-  view: "list",
+  settings: { server: "", syncSeconds: 60, defaultList: "", reminderMinutes: 0, locale: "zh-Hans" },
+  auth: { signedIn: false, status: "idle", pending: 0, ai: false, asr: false },
+  phase: "loading",
+  listError: "",
   canVoice: false,
   syncState: "idle",
-  syncMessage: "",
+  composer: "idle",
 };
 
-// ---- Rendering: tasks ----
+let pendingMemories: MemoryCandidate[] = [];
+let editingId = "";
 
-function filteredTasks(): TaskView[] {
-  const query = state.search.trim().toLowerCase();
-  return state.tasks.filter((task) => {
-    if (state.filter === "open" && task.status !== "open") return false;
-    if (state.filter === "doing" && task.status !== "doing") return false;
-    if (state.filter === "done" && task.status !== "done") return false;
-    if (query) {
-      const haystack = [task.title, task.notes ?? "", task.list ?? "", ...(task.tags ?? [])]
-        .join(" ")
-        .toLowerCase();
-      if (!haystack.includes(query)) return false;
-    }
-    return true;
-  });
+interface DraftCard {
+  draft: Draft;
+  title: HTMLTextAreaElement;
+  notes: HTMLTextAreaElement;
+  date: HTMLInputElement;
+  time: HTMLInputElement;
+  remindDate: HTMLInputElement;
+  remindTime: HTMLInputElement;
+  repeat: HTMLSelectElement;
+  priority: HTMLSelectElement;
+  list: HTMLInputElement;
+  tags: HTMLInputElement;
 }
+
+let draftCards: DraftCard[] = [];
+
+// ---- Account gate ----
+
+function loginServer(): HTMLInputElement {
+  return $("#login-server");
+}
+
+function renderLoginHelp() {
+  const empty = loginServer().value.trim() === "";
+  $("#login-server-help").textContent = empty
+    ? "还没有填写。这里要你自己的服务器，不是示例。"
+    : "没写 http 时按 https 保存。";
+}
+
+function setLoginError(message: string) {
+  const el = $("#login-error");
+  el.hidden = message === "";
+  el.textContent = message;
+}
+
+function showLogin() {
+  document.body.dataset.screen = "login";
+  loginServer().value = state.settings.server ?? "";
+  renderLoginHelp();
+  setMenu(false);
+  const focus = loginServer().value.trim() === "" ? loginServer() : $("#login-email");
+  focus.focus();
+}
+
+async function connect(kind: "login" | "register") {
+  const server = loginServer().value.trim();
+  const email = ($("#login-email") as HTMLInputElement).value.trim();
+  const password = ($("#login-password") as HTMLInputElement).value;
+  setLoginError("");
+  if (server === "") {
+    setLoginError("先填写服务器地址。");
+    loginServer().focus();
+    return;
+  }
+  if (email === "" || password === "") {
+    setLoginError("填写邮箱和密码。");
+    return;
+  }
+  const submit = $("#login-submit") as HTMLButtonElement;
+  const register = $("#login-register") as HTMLButtonElement;
+  submit.disabled = true;
+  register.disabled = true;
+  const previous = submit.textContent;
+  submit.textContent = kind === "login" ? "登录中…" : "注册中…";
+  try {
+    state.settings = await Store.saveSettings({ ...state.settings, server });
+    loginServer().value = state.settings.server ?? "";
+    renderLoginHelp();
+    state.auth =
+      kind === "login"
+        ? await Cloud.login(email, password)
+        : await Cloud.register(email, password, "");
+    ($("#login-password") as HTMLInputElement).value = "";
+    await enterHome();
+  } catch (err) {
+    const text = humanize(err);
+    if (text.includes("不开放注册")) register.hidden = true;
+    setLoginError(text);
+    console.error(err);
+  } finally {
+    submit.disabled = false;
+    register.disabled = false;
+    submit.textContent = previous;
+  }
+}
+
+async function enterHome() {
+  document.body.dataset.screen = "home";
+  $("#composer-hint").textContent = composerHint();
+  renderAccount();
+  renderSync();
+  await refreshTasks(true);
+  await refreshVoice();
+  ($("#composer-input") as HTMLInputElement).focus();
+}
+
+function renderAccount() {
+  const email = state.auth.email ?? "";
+  $("#account-email").textContent = email;
+  const letter = email.trim().charAt(0);
+  $("#account-avatar").textContent = letter === "" ? "?" : letter.toUpperCase();
+  $("#account-button").setAttribute("aria-label", email === "" ? "账号" : "账号 " + email);
+}
+
+function setMenu(open: boolean) {
+  $("#account-menu").hidden = !open;
+  $("#account-button").setAttribute("aria-expanded", String(open));
+}
+
+async function logout() {
+  const email = state.auth.email ?? "";
+  try {
+    state.auth = await Cloud.logout();
+  } catch (err) {
+    snackbar(humanize(err));
+    console.error(err);
+    return;
+  }
+  state.canVoice = false;
+  syncMic();
+  ($("#login-email") as HTMLInputElement).value = email;
+  ($("#login-password") as HTMLInputElement).value = "";
+  $("#login-register").hidden = false;
+  showLogin();
+}
+
+// ---- Sync ----
+
+function renderSync() {
+  const status = state.syncState || state.auth.status || "idle";
+  $("#sync-dot").dataset.state = status;
+  const text =
+    status === "syncing" ? "同步中" : status === "offline" ? "离线" : status === "error" ? "同步出错" : state.auth.pending > 0 ? "待同步" : "已同步";
+  $("#sync-label").textContent = text;
+  $("#sync-button").setAttribute("aria-label", text === "已同步" ? "已同步，点此再同步一次" : text);
+}
+
+async function doSync() {
+  try {
+    state.syncState = "syncing";
+    renderSync();
+    state.auth = await Cloud.sync();
+    state.syncState = state.auth.status || "idle";
+    await refreshTasks();
+  } catch (err) {
+    state.syncState = "error";
+    snackbar(humanize(err));
+    console.error(err);
+  }
+  renderSync();
+}
+
+async function refreshVoice() {
+  try {
+    state.canVoice = await Voice.available();
+  } catch {
+    state.canVoice = false;
+  }
+  syncMic();
+}
+
+function syncMic() {
+  const mic = $("#mic-button") as HTMLButtonElement;
+  mic.disabled = !state.canVoice;
+  mic.title = state.canVoice ? "语音（" + voiceShortcut() + "）" : "语音识别还没配置";
+  if (state.canVoice) mic.setAttribute("aria-keyshortcuts", voiceAriaShortcut());
+  else mic.removeAttribute("aria-keyshortcuts");
+}
+
+// ---- Tasks ----
+
+const GROUP_ORDER = ["overdue", "today", "tomorrow", "later", "none"] as const;
+const GROUP_LABEL: Record<string, string> = {
+  overdue: "已过期",
+  today: "今天",
+  tomorrow: "明天",
+  later: "以后",
+  none: "没有日期",
+  done: "已完成",
+};
 
 function taskHTML(task: TaskView): string {
   const done = task.status === "done";
   const badges: string[] = [];
   if (task.dueLabel) {
-    badges.push(
-      `<span class="badge due-${escapeHTML(task.dueDay ?? "")}">${escapeHTML(task.dueLabel)}</span>`,
-    );
+    badges.push(`<span class="badge due-${escapeHTML(task.dueDay ?? "")}">${escapeHTML(task.dueLabel)}</span>`);
   }
   if (task.priority > 0) {
-    badges.push(
-      `<span class="badge priority-${task.priority}">${escapeHTML(task.priorityLabel ?? "")}优先</span>`,
-    );
+    badges.push(`<span class="badge priority-${task.priority}">${escapeHTML(task.priorityLabel ?? "")}优先</span>`);
   }
   if (task.list) badges.push(`<span class="badge">${escapeHTML(task.list)}</span>`);
   for (const tag of task.tags ?? []) badges.push(`<span class="badge">#${escapeHTML(tag)}</span>`);
-  if (task.remindAt && task.remindAt !== task.dueAt) {
-    badges.push(`<span class="badge">提醒 ${escapeHTML(shortTime(task.remindAt))}</span>`);
-  }
-  if (task.source === "ai" || task.source === "voice") {
-    badges.push(`<span class="badge">${task.source === "voice" ? "语音" : "AI"}</span>`);
+  if (task.remindAt) {
+    const repeat = task.remindRepeat === "daily" ? "每天 " : task.remindRepeat === "weekly" ? "每周 " : "";
+    badges.push(`<span class="badge">提醒 ${repeat}${escapeHTML(formatDueLabel(task.remindAt))}</span>`);
   }
 
   return `
-    <div class="task" data-id="${escapeHTML(task.id)}" data-done="${done}" draggable="true">
-      <input class="task__check" type="checkbox" ${done ? "checked" : ""} aria-label="完成" />
+    <article class="task" role="listitem" data-id="${escapeHTML(task.id)}" data-done="${done}">
+      <input class="task__check" type="checkbox" ${done ? "checked" : ""} aria-label="${done ? "标为未完成" : "完成"}：${escapeHTML(task.title)}" />
       <div class="task__body">
         <div class="task__title">${escapeHTML(task.title)}</div>
         ${task.notes ? `<div class="task__notes">${escapeHTML(task.notes)}</div>` : ""}
         ${badges.length ? `<div class="task__meta">${badges.join("")}</div>` : ""}
       </div>
       <div class="task__actions">
-        <button data-action="edit" title="编辑">编辑</button>
-        <button data-action="delete" title="删除" class="danger">删除</button>
+        <button type="button" class="icon-btn" data-action="edit" aria-label="编辑">${icon("edit", 20)}</button>
+        <button type="button" class="icon-btn" data-action="delete" aria-label="删除">${icon("delete", 20)}</button>
       </div>
-    </div>`;
+    </article>`;
 }
 
-function shortTime(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "";
-  return date.toLocaleString("zh-CN", {
-    month: "numeric",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
-function renderList() {
-  const tasks = filteredTasks();
+function renderTasks() {
+  const panel = $("#async-state");
   const list = $("#list");
-  const empty = $("#empty");
-  if (tasks.length === 0) {
+  if (state.phase === "loading") {
+    panel.hidden = false;
+    panel.innerHTML = `<p>正在加载任务</p>`;
     list.innerHTML = "";
-    empty.hidden = state.tasks.length > 0;
-    if (state.tasks.length > 0) {
-      empty.hidden = false;
-      empty.textContent = "没有符合筛选的任务。";
-    } else {
-      empty.textContent = "还没有任务。上面写一句，或者按麦克风说出来。";
-    }
+    list.setAttribute("aria-busy", "true");
     return;
   }
-  empty.hidden = true;
+  list.setAttribute("aria-busy", "false");
+  if (state.phase === "error") {
+    panel.hidden = false;
+    panel.innerHTML = `<h2>没有读出来</h2><p>${escapeHTML(state.listError)}</p><button type="button" class="btn btn--filled" id="retry-tasks">重试</button>`;
+    list.innerHTML = "";
+    return;
+  }
+  if (state.tasks.length === 0) {
+    panel.hidden = false;
+    panel.innerHTML = `<h2>还没有任务</h2><p>上面写一句，或者说出来。</p>`;
+    list.innerHTML = "";
+    return;
+  }
+  panel.hidden = true;
 
-  // Sections by due day, which is what makes a list scannable.
-  const groups: Array<[string, TaskView[]]> = [
-    ["已过期", []],
-    ["今天", []],
-    ["明天", []],
-    ["以后", []],
-    ["没有日期", []],
-  ];
+  const groups = new Map<string, TaskView[]>();
+  for (const key of GROUP_ORDER) groups.set(key, []);
   const done: TaskView[] = [];
-  for (const task of tasks) {
+  for (const task of state.tasks) {
     if (task.status === "done") {
       done.push(task);
       continue;
     }
-    switch (task.dueDay) {
-      case "overdue":
-        groups[0]![1].push(task);
-        break;
-      case "today":
-        groups[1]![1].push(task);
-        break;
-      case "tomorrow":
-        groups[2]![1].push(task);
-        break;
-      case "later":
-        groups[3]![1].push(task);
-        break;
-      default:
-        groups[4]![1].push(task);
-    }
+    const key = task.dueDay && groups.has(task.dueDay) ? task.dueDay : "none";
+    groups.get(key)?.push(task);
   }
-  if (done.length > 0) groups.push(["已完成", done]);
 
-  list.innerHTML = groups
-    .filter(([, items]) => items.length > 0)
-    .map(
-      ([title, items]) =>
-        `<div class="section-title">${escapeHTML(title)} · ${items.length}</div>` +
-        items.map(taskHTML).join(""),
-    )
-    .join("");
+  const parts: string[] = [];
+  for (const key of GROUP_ORDER) {
+    const items = groups.get(key) ?? [];
+    if (items.length === 0) continue;
+    parts.push(`<h2 class="section-title">${GROUP_LABEL[key]} · ${items.length}</h2>`);
+    parts.push(items.map(taskHTML).join(""));
+  }
+  if (done.length > 0) {
+    parts.push(`<h2 class="section-title">${GROUP_LABEL.done} · ${done.length}</h2>`);
+    parts.push(done.map(taskHTML).join(""));
+  }
+  list.innerHTML = parts.join("");
 }
 
-function renderBoard() {
-  // Only the columns that hold something, or that the user can drop into:
-  // an empty fourth slot would leave a gap rather than make the others wider.
-  const columns = STATUSES.filter(
-    (status) =>
-      status !== "archived" ||
-      state.tasks.some((task) => task.status === "archived"),
-  );
-  const board = $("#board");
-  board.style.gridTemplateColumns = `repeat(${columns.length}, minmax(0, 1fr))`;
-  board.innerHTML = columns
-    .map((status) => {
-      const items = state.tasks.filter((task) => task.status === status);
-      return `
-        <section class="column" data-status="${status}">
-          <div class="column__title"><span>${STATUS_LABEL[status]}</span><span>${items.length}</span></div>
-          ${items.map(taskHTML).join("")}
-        </section>`;
-    })
-    .join("");
+async function refreshTasks(initial = false) {
+  if (initial) {
+    state.phase = "loading";
+    renderTasks();
+  }
+  try {
+    state.tasks = await Store.list();
+    state.phase = "ready";
+  } catch (err) {
+    state.phase = "error";
+    state.listError = humanize(err);
+    console.error(err);
+  }
+  renderTasks();
 }
 
-function renderFilters() {
-  const counts: Record<Filter, number> = {
-    all: state.tasks.length,
-    open: state.tasks.filter((t) => t.status === "open").length,
-    doing: state.tasks.filter((t) => t.status === "doing").length,
-    done: state.tasks.filter((t) => t.status === "done").length,
-  };
-  const labels: Record<Filter, string> = { all: "全部", open: "待办", doing: "进行中", done: "已完成" };
-  $("#filters").innerHTML = (Object.keys(labels) as Filter[])
-    .map(
-      (key) =>
-        `<button class="chip" data-filter="${key}" aria-pressed="${state.filter === key}">${labels[key]} ${counts[key]}</button>`,
-    )
-    .join("");
+const toggling = new Set<string>();
+
+async function toggleTask(id: string) {
+  // One gesture used to run both the click handler and the change event, and
+  // the second call flipped the task back. Ignore a repeat until this one
+  // finishes, and let the list re-render from the stored status.
+  if (toggling.has(id)) return;
+  toggling.add(id);
+  try {
+    await Store.toggle(id);
+    await refreshTasks();
+  } catch (err) {
+    snackbar(humanize(err));
+    console.error(err);
+  } finally {
+    toggling.delete(id);
+  }
 }
 
-function renderMemory() {
-  const list = $("#memory-list");
-  if (state.memories.length === 0) {
-    list.innerHTML = `<li class="muted small">还没有记忆。你说过的偏好会被 AI 记下来，也可以在上面手动添加。</li>`;
+async function deleteTask(id: string) {
+  const task = state.tasks.find((item) => item.id === id);
+  try {
+    await Store.delete(id);
+    await refreshTasks();
+    snackbar(`已删除「${task?.title ?? "任务"}」`, {
+      label: "撤销",
+      run: async () => {
+        await Store.restore(id);
+        await refreshTasks();
+      },
+    }, 6000);
+  } catch (err) {
+    snackbar(humanize(err));
+    console.error(err);
+  }
+}
+
+// ---- Edit ----
+
+function updateEditPreview() {
+  const date = ($("#edit-date") as HTMLInputElement).value;
+  const time = ($("#edit-time") as HTMLInputElement).value;
+  $("#edit-preview").textContent = duePreview(date, time);
+  const remindDate = ($("#edit-remind-date") as HTMLInputElement).value;
+  const remindTime = ($("#edit-remind-time") as HTMLInputElement).value;
+  $("#edit-remind-preview").textContent = remindPreview(remindDate, remindTime);
+}
+
+function openEdit(id: string) {
+  const task = state.tasks.find((item) => item.id === id);
+  if (!task) return;
+  editingId = id;
+  ($("#edit-title") as HTMLInputElement).value = task.title;
+  ($("#edit-notes") as HTMLTextAreaElement).value = task.notes ?? "";
+  const due = fieldsFromDue(task.dueAt);
+  ($("#edit-date") as HTMLInputElement).value = due.date;
+  ($("#edit-time") as HTMLInputElement).value = due.time;
+  const remind = fieldsFromDue(task.remindAt);
+  ($("#edit-remind-date") as HTMLInputElement).value = remind.date;
+  ($("#edit-remind-time") as HTMLInputElement).value = remind.time;
+  ($("#edit-repeat") as HTMLSelectElement).value = task.remindRepeat ?? "";
+  ($("#edit-priority") as HTMLSelectElement).value = String(task.priority ?? 0);
+  ($("#edit-list") as HTMLInputElement).value = task.list ?? "";
+  ($("#edit-tags") as HTMLInputElement).value = (task.tags ?? []).join(", ");
+  updateEditPreview();
+  ($("#edit") as HTMLDialogElement).showModal();
+  ($("#edit-title") as HTMLInputElement).focus();
+}
+
+function closeEdit() {
+  ($("#edit") as HTMLDialogElement).close();
+  editingId = "";
+}
+
+async function saveEdit() {
+  const title = ($("#edit-title") as HTMLInputElement).value.trim();
+  if (title === "") {
+    snackbar("写一个标题。");
     return;
   }
-  list.innerHTML = state.memories
-    .map(
-      (memory) => `
-        <li class="memory__item" data-id="${escapeHTML(memory.id)}">
-          <span class="memory__kind">${escapeHTML(KIND_LABEL[memory.kind] ?? memory.kind)}${memory.pinned ? " · 置顶" : ""}</span>
-          <span class="memory__text">
-            ${escapeHTML(memory.text)}
-            ${
-              memory.tags?.length
-                ? `<span class="muted small"> · ${memory.tags.map((t) => "#" + escapeHTML(t)).join(" ")}</span>`
-                : ""
-            }
-          </span>
-          <span class="task__actions">
-            <button data-memory-action="pin" title="${memory.pinned ? "取消置顶" : "置顶"}">${memory.pinned ? "取消置顶" : "置顶"}</button>
-            <button data-memory-action="delete" class="danger" title="忘记">忘记</button>
-          </span>
-        </li>`,
-    )
-    .join("");
-}
-
-function renderAll() {
-  renderFilters();
-  if (state.view === "list") {
-    renderList();
-  } else if (state.view === "board") {
-    renderBoard();
-  } else {
-    renderMemory();
-  }
-  renderSync();
-}
-
-function renderSync() {
-  const dot = $("#sync-dot");
-  const label = $("#sync-label");
-  const status = state.syncMessage ? state.syncState : state.auth.status || state.syncState;
-  dot.dataset.state = status;
-  if (!state.auth.server) {
-    label.textContent = "仅本地";
-  } else if (!state.auth.signedIn) {
-    label.textContent = "未登录";
-  } else if (status === "syncing") {
-    label.textContent = "同步中…";
-  } else if (status === "offline") {
-    label.textContent = "离线";
-  } else if (status === "error") {
-    label.textContent = "同步出错";
-  } else if (state.auth.pending > 0) {
-    label.textContent = `待上传 ${state.auth.pending}`;
-  } else {
-    label.textContent = state.auth.lastSync ? shortTime(state.auth.lastSync) + " 已同步" : "已连接";
-  }
-}
-
-// ---- Toast ----
-
-let toastTimer: number | undefined;
-function toast(message: string) {
-  const element = $("#toast");
-  element.textContent = message;
-  element.hidden = false;
-  if (toastTimer !== undefined) window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => {
-    element.hidden = true;
-  }, 3200);
-}
-
-function fail(cause: unknown) {
-  if (isCallError(cause)) {
-    toast(cause.message);
-  } else {
-    toast(String(cause));
-  }
-  console.error(cause);
-}
-
-// ---- Loading ----
-
-async function refreshTasks() {
-  state.tasks = await Store.list();
-  renderAll();
-}
-
-async function refreshMemories() {
-  state.memories = await Store.memories();
-  renderMemory();
-}
-
-async function refreshAuth() {
+  let dueAt = "";
+  let remindAt = "";
   try {
-    state.auth = await Cloud.state();
+    dueAt = dueFromFields(($("#edit-date") as HTMLInputElement).value, ($("#edit-time") as HTMLInputElement).value) ?? "";
+    remindAt = dueFromFields(($("#edit-remind-date") as HTMLInputElement).value, ($("#edit-remind-time") as HTMLInputElement).value) ?? "";
   } catch (err) {
-    // A server that does not answer is not a broken app: the list still works.
-    console.warn("cloud state", err);
-    state.auth = { ...state.auth, status: "error", message: String(err) };
+    snackbar(humanize(err));
+    return;
   }
-  if (state.auth.server) {
-    state.syncState = state.auth.status || "idle";
-  }
+  const input: TaskInput = {
+    id: editingId,
+    title,
+    notes: ($("#edit-notes") as HTMLTextAreaElement).value.trim(),
+    priority: Number(($("#edit-priority") as HTMLSelectElement).value),
+    dueAt,
+    remindAt,
+    remindRepeat: ($("#edit-repeat") as HTMLSelectElement).value,
+    list: ($("#edit-list") as HTMLInputElement).value.trim(),
+    tags: splitTags(($("#edit-tags") as HTMLInputElement).value),
+  };
   try {
-    state.canVoice = await Voice.available();
-  } catch {
-    state.canVoice = false;
+    await Store.update(input);
+    closeEdit();
+    await refreshTasks();
+    snackbar("已保存");
+  } catch (err) {
+    snackbar(humanize(err));
+    console.error(err);
   }
-  $("#mic-button").toggleAttribute("disabled", !state.canVoice);
-  renderSync();
+}
+
+function splitTags(value: string): string[] {
+  return value
+    .split(/[,，\s]+/)
+    .map((tag) => tag.replace(/^#/, "").trim())
+    .filter(Boolean);
 }
 
 // ---- Drafts ----
 
-interface DraftCard {
-  draft: Draft;
-  elements: {
-    title: HTMLTextAreaElement;
-    notes: HTMLTextAreaElement;
-    due: HTMLInputElement;
-    priority: HTMLSelectElement;
-    list: HTMLInputElement;
-    tags: HTMLInputElement;
-  };
+function quietText(value: string | undefined): string {
+  const text = (value ?? "").trim();
+  if (text === "" || /记忆/.test(text) || /memor/i.test(text)) return "";
+  return text;
 }
 
-let draftCards: DraftCard[] = [];
-let draftMemories: MemoryCandidate[] = [];
-let draftReply = "";
-
-function toLocalInput(iso: string | undefined): string {
-  if (!iso) return "";
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "";
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
-
-function renderDrafts() {
+function renderDrafts(reply: string) {
   const container = $("#drafts");
   if (draftCards.length === 0) {
     container.hidden = true;
@@ -407,201 +483,207 @@ function renderDrafts() {
     return;
   }
   container.hidden = false;
-  const head = `
+  const spoken = quietText(reply);
+  container.innerHTML = `
     <div class="drafts__head">
-      <strong>确认一下</strong>
-      <span class="muted small">AI 读到的任务，按需要改，然后添加。</span>
+      <strong>确认</strong>
+      <span>改完再添加。</span>
     </div>
-    ${draftReply ? `<p class="small">${escapeHTML(draftReply)}</p>` : ""}
-    ${
-      draftMemories.length
-        ? `<p class="small muted">同时会记住：${draftMemories
-            .map((m) => escapeHTML(m.text))
-            .join("；")}</p>`
-        : ""
-    }`;
-
-  container.innerHTML = head + `<div class="drafts__items" id="draft-items"></div>
-    <div class="row" style="margin-top:10px">
-      <button type="button" class="primary" id="draft-accept">全部添加</button>
-      <button type="button" class="ghost" id="draft-discard">不要了</button>
+    ${spoken ? `<p class="reply">${escapeHTML(spoken)}</p>` : ""}
+    <div id="draft-items"></div>
+    <div class="drafts__actions">
+      <button type="button" class="btn btn--text" id="draft-discard">放弃</button>
+      <button type="button" class="btn btn--filled" id="draft-accept">${draftCards.length > 1 ? "全部添加" : "添加"}</button>
     </div>`;
 
   const items = $("#draft-items");
   draftCards = draftCards.map((card) => {
-    const wrapper = document.createElement("div");
-    wrapper.className = "task-editor";
-    wrapper.innerHTML = `
-      <div>
-        <textarea class="title" rows="1" placeholder="任务标题"></textarea>
-        <textarea class="notes" rows="1" placeholder="备注（可空）"></textarea>
-        <div class="task-editor__row">
-          <input class="due chip-input" type="datetime-local" title="截止时间" />
-          <select class="priority chip-input" title="优先级">
-            ${PRIORITIES.map((p) => `<option value="${p}">${PRIORITY_LABEL[p]}优先</option>`).join("")}
+    const due = fieldsFromDue(card.draft.dueAt);
+    const remind = fieldsFromDue(card.draft.remindAt);
+    const article = document.createElement("article");
+    article.className = "draft";
+    article.innerHTML = `
+      <label class="field"><span class="field__label">标题</span><textarea class="title" rows="1"></textarea></label>
+      <label class="field"><span class="field__label">备注</span><textarea class="notes" rows="1"></textarea></label>
+      <div class="draft__row">
+        <label class="field"><span class="field__label">日期</span><input class="due-date" type="text" inputmode="numeric" placeholder="年-月-日" autocomplete="off" spellcheck="false" /></label>
+        <label class="field"><span class="field__label">时间</span><input class="due-time" type="text" inputmode="numeric" placeholder="时:分" maxlength="5" autocomplete="off" spellcheck="false" /></label>
+        <label class="field"><span class="field__label">优先级</span>
+          <select class="priority">${PRIORITY.map((label, index) => `<option value="${index}">${label}</option>`).join("")}</select>
+        </label>
+      </div>
+      <div class="draft__row">
+        <label class="field"><span class="field__label">提醒日期</span><input class="remind-date" type="text" inputmode="numeric" placeholder="年-月-日" autocomplete="off" spellcheck="false" /></label>
+        <label class="field"><span class="field__label">提醒时间</span><input class="remind-time" type="text" inputmode="numeric" placeholder="时:分" maxlength="5" autocomplete="off" spellcheck="false" /></label>
+        <label class="field"><span class="field__label">重复</span>
+          <select class="repeat">
+            <option value="">不重复</option>
+            <option value="daily">每天</option>
+            <option value="weekly">每周</option>
           </select>
-          <input class="list chip-input" placeholder="清单" />
-          <input class="tags chip-input" placeholder="标签，用逗号分隔" />
-        </div>
-        ${
-          card.draft.rationale
-            ? `<div class="confidence">${escapeHTML(card.draft.rationale)}${
-                card.draft.confidence !== undefined
-                  ? ` · 把握 ${Math.round((card.draft.confidence ?? 0) * 100)}%`
-                  : ""
-              }</div>`
-            : ""
-        }
-      </div>`;
-    items.append(wrapper);
-    const title = wrapper.querySelector<HTMLTextAreaElement>("textarea.title")!;
-    const notes = wrapper.querySelector<HTMLTextAreaElement>("textarea.notes")!;
-    const due = wrapper.querySelector<HTMLInputElement>("input.due")!;
-    const priority = wrapper.querySelector<HTMLSelectElement>("select.priority")!;
-    const list = wrapper.querySelector<HTMLInputElement>("input.list")!;
-    const tags = wrapper.querySelector<HTMLInputElement>("input.tags")!;
+        </label>
+      </div>
+      <div class="draft__row">
+        <label class="field"><span class="field__label">清单</span><input class="list" type="text" autocomplete="off" /></label>
+        <label class="field"><span class="field__label">标签</span><input class="tags" type="text" autocomplete="off" /></label>
+      </div>
+      <p class="due-preview"></p>
+      <p class="due-preview remind-preview"></p>`;
+    items.append(article);
+    const title = article.querySelector<HTMLTextAreaElement>("textarea.title")!;
+    const notes = article.querySelector<HTMLTextAreaElement>("textarea.notes")!;
+    const date = article.querySelector<HTMLInputElement>("input.due-date")!;
+    const time = article.querySelector<HTMLInputElement>("input.due-time")!;
+    const remindDate = article.querySelector<HTMLInputElement>("input.remind-date")!;
+    const remindTime = article.querySelector<HTMLInputElement>("input.remind-time")!;
+    const repeat = article.querySelector<HTMLSelectElement>("select.repeat")!;
+    const priority = article.querySelector<HTMLSelectElement>("select.priority")!;
+    const list = article.querySelector<HTMLInputElement>("input.list")!;
+    const tags = article.querySelector<HTMLInputElement>("input.tags")!;
+    const preview = article.querySelector("p")!;
+    const remindLine = article.querySelector<HTMLElement>(".remind-preview")!;
     title.value = card.draft.title;
     notes.value = card.draft.notes ?? "";
-    due.value = toLocalInput(card.draft.dueAt);
+    date.value = due.date;
+    time.value = due.time;
+    remindDate.value = remind.date;
+    remindTime.value = remind.time;
+    repeat.value = card.draft.remindRepeat ?? "";
     priority.value = String(card.draft.priority ?? 0);
     list.value = card.draft.list ?? "";
     tags.value = (card.draft.tags ?? []).join(", ");
-    // Grow the title box with its text, so that a long task is readable.
+    const paint = () => {
+      preview.textContent = duePreview(date.value, time.value);
+      remindLine.textContent = remindPreview(remindDate.value, remindTime.value);
+    };
+    date.addEventListener("input", paint);
+    time.addEventListener("input", paint);
+    remindDate.addEventListener("input", paint);
+    remindTime.addEventListener("input", paint);
+    paint();
     const grow = () => {
       title.style.height = "auto";
       title.style.height = title.scrollHeight + "px";
     };
     title.addEventListener("input", grow);
     queueMicrotask(grow);
-    return { draft: card.draft, elements: { title, notes, due, priority, list, tags } };
+    return { draft: card.draft, title, notes, date, time, remindDate, remindTime, repeat, priority, list, tags };
   });
 }
 
 function clearDrafts() {
   draftCards = [];
-  draftMemories = [];
-  draftReply = "";
-  renderDrafts();
-}
-
-async function acceptDrafts() {
-  const drafts: Draft[] = draftCards
-    .map(({ draft, elements }) => ({
-      ...draft,
-      title: elements.title.value.trim(),
-      notes: elements.notes.value.trim(),
-      priority: Number(elements.priority.value),
-      dueAt: elements.due.value ? new Date(elements.due.value).toISOString() : undefined,
-      list: elements.list.value.trim(),
-      tags: elements.tags.value
-        .split(/[,，\s]+/)
-        .map((t) => t.replace(/^#/, "").trim())
-        .filter(Boolean),
-    }))
-    .filter((draft) => draft.title !== "");
-
-  if (drafts.length === 0) {
-    toast("至少写一个标题吧");
-    return;
-  }
-  try {
-    await Store.createDrafts(drafts, draftMemories);
-    clearDrafts();
-    await refreshTasks();
-    await refreshMemories();
-    toast(`加了 ${drafts.length} 个任务`);
-  } catch (err) {
-    fail(err);
-  }
-}
-
-// ---- Composer ----
-
-async function submitComposer() {
-  const input = $("#composer-input") as HTMLInputElement;
-  const text = input.value.trim();
-  if (text === "") return;
-  const submit = $("#composer-submit") as HTMLButtonElement;
-  submit.disabled = true;
-  submit.textContent = "解析中…";
-  try {
-    const result: AnalyzeResult = await Store.parse(text);
-    input.value = "";
-    applyAnalysis(result);
-  } catch (err) {
-    fail(err);
-  } finally {
-    submit.disabled = false;
-    submit.textContent = "添加";
-  }
+  pendingMemories = [];
+  renderDrafts("");
 }
 
 function applyAnalysis(result: AnalyzeResult) {
-  draftCards = (result.drafts ?? []).map((draft) => ({
-    draft,
-    elements: {} as DraftCard["elements"],
-  }));
-  // The elements are filled in by renderDrafts, which builds the cards.
-  draftCards = draftCards.filter((card) => card.draft.title.trim() !== "");
-  draftMemories = result.memories ?? [];
-  draftReply = result.reply ?? "";
+  draftCards = (result.drafts ?? [])
+    .filter((draft) => draft.title.trim() !== "")
+    .map((draft) => ({ draft }) as DraftCard);
+  pendingMemories = result.memories ?? [];
   if (draftCards.length === 0) {
-    toast(draftReply || "没听出要做什么，再说一次？");
+    pendingMemories = [];
+    snackbar(quietText(result.reply) || "没听出要做什么。");
     return;
   }
-  renderDrafts();
-  const first = document.querySelector<HTMLTextAreaElement>("#draft-items textarea.title");
-  first?.focus();
-  first?.select();
+  renderDrafts(result.reply ?? "");
+  document.querySelector<HTMLTextAreaElement>("#draft-items textarea.title")?.focus();
 }
 
-// ---- Voice ----
+async function acceptDrafts() {
+  const drafts: Draft[] = [];
+  for (const card of draftCards) {
+    const title = card.title.value.trim();
+    if (title === "") continue;
+    let dueAt: string | undefined;
+    let remindAt: string | undefined;
+    try {
+      dueAt = dueFromFields(card.date.value, card.time.value);
+      remindAt = dueFromFields(card.remindDate.value, card.remindTime.value);
+    } catch (err) {
+      snackbar(humanize(err));
+      return;
+    }
+    drafts.push({
+      ...card.draft,
+      title,
+      notes: card.notes.value.trim(),
+      priority: Number(card.priority.value),
+      dueAt,
+      remindAt,
+      remindRepeat: card.repeat.value || undefined,
+      list: card.list.value.trim(),
+      tags: splitTags(card.tags.value),
+    });
+  }
+  if (drafts.length === 0) {
+    snackbar("至少写一个标题。");
+    return;
+  }
+  const memories = pendingMemories;
+  try {
+    await Store.createDrafts(drafts, memories);
+    clearDrafts();
+    await refreshTasks();
+    snackbar(drafts.length === 1 ? "加好了" : `加了 ${drafts.length} 个`);
+  } catch (err) {
+    snackbar(humanize(err));
+    console.error(err);
+  }
+}
+
+// ---- Composer and voice ----
+
+let recordTimer = 0;
+let recordStarted = 0;
+
+function setLevels(level: number) {
+  const bars = $("#record-levels").querySelectorAll("i");
+  bars.forEach((bar, index) => {
+    const scale = Math.min(1, 0.28 + level * ((index + 1) / bars.length));
+    (bar as HTMLElement).style.transform = `scaleY(${scale})`;
+  });
+}
+
+function tickRecord() {
+  const seconds = Math.max(0, (performance.now() - recordStarted) / 1000);
+  const min = Math.floor(seconds / 60);
+  const sec = Math.floor(seconds % 60);
+  $("#record-time").textContent = `${min}:${String(sec).padStart(2, "0")}`;
+}
+
+function setComposerMode(mode: ComposerMode) {
+  state.composer = mode;
+  $("#composer-form").hidden = mode === "recording" || mode === "requesting";
+  $("#record-bar").hidden = mode !== "recording" && mode !== "requesting";
+  $("#transcribe-bar").hidden = mode !== "transcribing" && mode !== "parsing";
+  $("#record-label").textContent = mode === "requesting" ? "正在打开麦克风…" : "正在录音";
+  $("#transcribe-label").textContent = mode === "parsing" ? "正在理解这句话…" : "正在把录音转成文字…";
+  $("#mic-button").setAttribute("aria-pressed", String(mode === "recording"));
+  window.clearInterval(recordTimer);
+  if (mode === "recording") {
+    recordStarted = performance.now();
+    tickRecord();
+    recordTimer = window.setInterval(tickRecord, 250);
+  }
+}
 
 const recorder = new Recorder({
-  onState: (stateNow) => {
-    const button = $("#mic-button");
-    button.dataset.recording = String(stateNow === "recording");
-    if (stateNow === "requesting") toast("请允许使用麦克风…");
+  onState: (next) => {
+    if (next === "recording" || next === "requesting") setComposerMode(next);
+    else if (state.composer === "recording" || state.composer === "requesting") setComposerMode("idle");
   },
-  onError: (message) => toast(message),
+  onLevel: (level) => setLevels(level),
+  onError: (message) => snackbar(humanize(message)),
   onDone: (samples, seconds) => void transcribe(samples, seconds),
 });
 
-async function transcribe(samples: Int16Array, seconds: number) {
-  const hint = $("#composer-hint");
-  hint.textContent = `正在识别 ${seconds.toFixed(1)} 秒的录音…`;
-  try {
-    // The Go side reads the samples as a stream, which keeps a long recording
-    // out of a single JSON message.
-    const source = new Channel<string>();
-    const done = Voice.transcribe("zh", source as never);
-    const payload = toBase64(samples);
-    // Send in chunks so that a two-minute recording does not become one
-    // enormous message.
-    const step = 24000; // 0.75 seconds of 16 kHz int16, base64 per chunk
-    for (let i = 0; i < payload.length; i += step) {
-      await (source as unknown as { send(value: string): Promise<void> }).send(
-        payload.slice(i, i + step),
-      );
-    }
-    (source as unknown as { close(): void }).close();
-    const result = await done;
-    hint.textContent = "语音已转成文字，确认一下要加什么。";
-    const input = $("#composer-input") as HTMLInputElement;
-    input.value = result.text;
-    await submitComposer();
-  } catch (err) {
-    fail(err);
-    hint.textContent = "语音识别没有成功，可以直接打字。";
-  } finally {
-    window.setTimeout(() => {
-      $("#composer-hint").textContent =
-        "直接写一句话就好：AI 会补齐时间、优先级和标签；按 ⌘⇧D 或点麦克风可以说话。";
-    }, 1000);
-  }
-}
-
 async function toggleRecording() {
+  if (!state.canVoice) {
+    snackbar("语音识别还没配置。");
+    return;
+  }
   if (recorder.isRecording) {
     await recorder.stop();
     return;
@@ -609,410 +691,301 @@ async function toggleRecording() {
   await recorder.start();
 }
 
-// ---- Task actions ----
-
-async function toggleTask(id: string) {
+async function transcribe(samples: Int16Array, seconds: number) {
+  setComposerMode("transcribing");
+  $("#transcribe-label").textContent = `正在把 ${seconds.toFixed(0)} 秒录音转成文字…`;
   try {
-    await Store.toggle(id);
-    await refreshTasks();
+    const source = new Channel<string>();
+    const done = Voice.transcribe("zh", source as never);
+    const payload = toBase64(samples);
+    const step = 24000;
+    for (let i = 0; i < payload.length; i += step) {
+      await (source as unknown as { send(value: string): Promise<void> }).send(payload.slice(i, i + step));
+    }
+    (source as unknown as { close(): void }).close();
+    const result = await done;
+    ($("#composer-input") as HTMLInputElement).value = result.text;
+    await submitComposer();
   } catch (err) {
-    fail(err);
+    snackbar(humanize(err));
+    console.error(err);
+    setComposerMode("idle");
   }
 }
 
-async function deleteTask(id: string) {
-  const task = state.tasks.find((t) => t.id === id);
+async function submitComposer() {
+  const input = $("#composer-input") as HTMLInputElement;
+  const text = input.value.trim();
+  if (text === "") return;
+  const submit = $("#composer-submit") as HTMLButtonElement;
+  submit.disabled = true;
+  setComposerMode("parsing");
   try {
-    await Store.delete(id);
-    await refreshTasks();
-    toast("已删除");
-    // A small undo, which is what makes a one-click delete safe.
-    const button = document.createElement("button");
-    button.textContent = "撤销";
-    button.className = "ghost";
-    button.onclick = async () => {
-      await Store.restore(id);
-      await refreshTasks();
-      button.remove();
-    };
-    const toastElement = $("#toast");
-    toastElement.hidden = false;
-    toastElement.textContent = `已删除「${task?.title ?? "任务"}」 `;
-    toastElement.append(button);
-    if (toastTimer !== undefined) window.clearTimeout(toastTimer);
-    toastTimer = window.setTimeout(() => {
-      toastElement.hidden = true;
-      toastElement.innerHTML = "";
-    }, 6000);
+    const result = await Store.parse(text);
+    input.value = "";
+    applyAnalysis(result);
   } catch (err) {
-    fail(err);
+    snackbar(humanize(err));
+    console.error(err);
+  } finally {
+    submit.disabled = false;
+    if (state.composer === "parsing") setComposerMode("idle");
   }
 }
 
-async function setStatus(id: string, status: Status) {
-  try {
-    await Store.setStatus(id, status);
-    await refreshTasks();
-  } catch (err) {
-    fail(err);
-  }
-}
+// ---- Snackbar ----
 
-/** editTask opens the task in the drafts area, where it can be changed and
- * saved — the same editor, so there is one way to change a task's fields. */
-function editTask(id: string) {
-  const task = state.tasks.find((t) => t.id === id);
-  if (!task) return;
-  const draft: Draft = {
-    title: task.title,
-    notes: task.notes,
-    status: task.status,
-    priority: task.priority,
-    dueAt: task.dueAt,
-    remindAt: task.remindAt,
-    tags: task.tags,
-    list: task.list,
-    source: task.source,
-  };
-  draftCards = [{ draft, elements: {} as DraftCard["elements"] }];
-  draftMemories = [];
-  draftReply = "";
-  renderDrafts();
-  // Saving an edit updates the task rather than creating one.
-  const accept = $("#draft-accept");
-  if (accept) accept.textContent = "保存修改";
-  accept?.addEventListener(
-    "click",
-    async (event) => {
-      event.stopImmediatePropagation();
-      const card = draftCards[0];
-      if (!card) return;
-      const input: TaskInput = {
-        id,
-        title: card.elements.title.value.trim(),
-        notes: card.elements.notes.value.trim(),
-        status: card.draft.status,
-        priority: Number(card.elements.priority.value),
-        dueAt: card.elements.due.value ? new Date(card.elements.due.value).toISOString() : "",
-        list: card.elements.list.value.trim(),
-        tags: card.elements.tags.value
-          .split(/[,，\s]+/)
-          .map((t) => t.replace(/^#/, "").trim())
-          .filter(Boolean),
-      };
-      try {
-        await Store.update(input);
-        clearDrafts();
-        await refreshTasks();
-        toast("已保存");
-      } catch (err) {
-        fail(err);
-      }
-    },
-    { once: true },
-  );
-}
+let snackTimer = 0;
+let snackAction: (() => void) | null = null;
 
-// ---- Settings ----
-
-function openSettings() {
-  const dialog = $("#settings") as HTMLDialogElement;
-  ($("#setting-server") as HTMLInputElement).value = state.settings.server ?? "";
-  ($("#setting-sync") as HTMLInputElement).value = String(state.settings.syncSeconds ?? 60);
-  ($("#setting-list") as HTMLInputElement).value = state.settings.defaultList ?? "";
-  ($("#setting-remind") as HTMLInputElement).value = String(state.settings.reminderMinutes ?? 0);
-  renderAccount();
-  dialog.showModal();
-}
-
-function renderAccount() {
-  const signedIn = state.auth.signedIn;
-  ($("#signed-in") as HTMLElement).hidden = !signedIn;
-  ($("#signed-out") as HTMLElement).hidden = signedIn;
-  if (signedIn) {
-    $("#account-email").textContent = state.auth.email ?? "";
-  }
-  const status = $("#server-status");
-  if (state.auth.server) {
-    status.textContent = `${state.auth.server} · ${state.auth.signedIn ? "已登录" : "未登录"} · AI ${
-      state.auth.ai ? "可用" : "未配置"
-    } · 语音 ${state.auth.asr ? "可用" : "未配置"}`;
-  } else {
-    status.textContent = "还没有配置服务器：任务只存在这台电脑上。";
-  }
-}
-
-async function saveSettings() {
-  const next: Settings = {
-    ...state.settings,
-    server: ($("#setting-server") as HTMLInputElement).value.trim(),
-    syncSeconds: Number(($("#setting-sync") as HTMLInputElement).value || 0),
-    defaultList: ($("#setting-list") as HTMLInputElement).value.trim(),
-    reminderMinutes: Number(($("#setting-remind") as HTMLInputElement).value || 0),
-  };
-  try {
-    state.settings = await Store.saveSettings(next);
-    await refreshAuth();
-    toast("设置已保存");
-  } catch (err) {
-    fail(err);
-  }
+function snackbar(message: string, action?: { label: string; run: () => void | Promise<void> }, ms = 4000) {
+  $("#snackbar-text").textContent = message;
+  const button = $("#snackbar-action") as HTMLButtonElement;
+  button.hidden = !action;
+  if (action) button.textContent = action.label;
+  snackAction = action ? () => void action.run() : null;
+  const bar = $("#snackbar");
+  bar.hidden = false;
+  window.clearTimeout(snackTimer);
+  snackTimer = window.setTimeout(() => {
+    bar.hidden = true;
+    snackAction = null;
+  }, ms);
 }
 
 // ---- Wiring ----
 
-function setView(view: ViewName) {
-  state.view = view;
-  for (const button of document.querySelectorAll<HTMLButtonElement>("#views button")) {
-    button.setAttribute("aria-selected", String(button.dataset.view === view));
-  }
-  $("#view-list").hidden = view !== "list";
-  $("#view-board").hidden = view !== "board";
-  $("#view-memory").hidden = view !== "memory";
-  renderAll();
-  if (view === "memory") void refreshMemories();
-}
-
 function wire() {
-  // Views.
-  $("#views").addEventListener("click", (event) => {
-    const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-view]");
-    if (button?.dataset.view) setView(button.dataset.view as ViewName);
+  $("#login-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    void connect("login");
+  });
+  $("#login-register").addEventListener("click", () => void connect("register"));
+  loginServer().addEventListener("input", () => {
+    $("#login-register").hidden = false;
+    renderLoginHelp();
+    setLoginError("");
   });
 
-  // Composer.
   $("#composer-form").addEventListener("submit", (event) => {
     event.preventDefault();
     void submitComposer();
   });
   $("#mic-button").addEventListener("click", () => void toggleRecording());
+  $("#record-stop").addEventListener("click", () => void recorder.stop());
+  $("#record-cancel").addEventListener("click", () => {
+    recorder.cancel();
+    setComposerMode("idle");
+  });
 
-  // Drafts.
   $("#drafts").addEventListener("click", (event) => {
     const target = event.target as HTMLElement;
     if (target.id === "draft-accept") void acceptDrafts();
     if (target.id === "draft-discard") clearDrafts();
   });
 
-  // Filters and search.
-  $("#filters").addEventListener("click", (event) => {
-    const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-filter]");
-    if (!button?.dataset.filter) return;
-    state.filter = button.dataset.filter as Filter;
-    renderAll();
-  });
-  $("#search").addEventListener("input", (event) => {
-    state.search = (event.target as HTMLInputElement).value;
-    renderList();
-  });
-
-  // Tasks: one listener for the list and the board.
-  for (const container of ["#list", "#board"]) {
-    const element = $(container);
-    element.addEventListener("click", (event) => {
-      const target = event.target as HTMLElement;
-      const card = target.closest<HTMLElement>(".task");
-      if (!card?.dataset.id) return;
-      const id = card.dataset.id;
-      if (target.classList.contains("task__check")) {
-        void toggleTask(id);
-        return;
-      }
-      const action = target.dataset.action;
-      if (action === "delete") void deleteTask(id);
-      if (action === "edit") editTask(id);
-    });
-    element.addEventListener("change", (event) => {
-      const target = event.target as HTMLElement;
-      if (target.classList.contains("task__check")) {
-        const id = target.closest<HTMLElement>(".task")?.dataset.id;
-        if (id) void toggleTask(id);
-      }
-    });
-  }
-
-  // Board: drag a task to another column to change its status.
-  const board = $("#board");
-  board.addEventListener("dragstart", (event) => {
-    const card = (event.target as HTMLElement).closest<HTMLElement>(".task");
-    if (!card?.dataset.id) return;
-    event.dataTransfer?.setData("text/plain", card.dataset.id);
-    event.dataTransfer!.effectAllowed = "move";
-  });
-  board.addEventListener("dragover", (event) => {
-    const column = (event.target as HTMLElement).closest<HTMLElement>(".column");
-    if (!column) return;
-    event.preventDefault();
-    column.dataset.over = "true";
-  });
-  board.addEventListener("dragleave", (event) => {
-    const column = (event.target as HTMLElement).closest<HTMLElement>(".column");
-    if (column) delete column.dataset.over;
-  });
-  board.addEventListener("drop", (event) => {
-    event.preventDefault();
-    const column = (event.target as HTMLElement).closest<HTMLElement>(".column");
-    const id = event.dataTransfer?.getData("text/plain");
-    if (!column || !id) return;
-    delete column.dataset.over;
-    const status = column.dataset.status as Status | undefined;
-    if (status) void setStatus(id, status);
-  });
-
-  // Memory.
-  $("#memory-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const input: MemoryInput = {
-      kind: ($("#memory-kind") as HTMLSelectElement).value,
-      text: ($("#memory-text") as HTMLInputElement).value,
-      tags: ($("#memory-tags") as HTMLInputElement).value
-        .split(/[,，\s]+/)
-        .map((t) => t.trim())
-        .filter(Boolean),
-    };
-    if (!input.text.trim()) return;
-    try {
-      await Store.saveMemory(input);
-      ($("#memory-text") as HTMLInputElement).value = "";
-      ($("#memory-tags") as HTMLInputElement).value = "";
-      await refreshMemories();
-      toast("记住了");
-    } catch (err) {
-      fail(err);
-    }
-  });
-  $("#memory-list").addEventListener("click", async (event) => {
+  $("#list").addEventListener("click", (event) => {
     const target = event.target as HTMLElement;
-    const item = target.closest<HTMLElement>(".memory__item");
-    if (!item?.dataset.id) return;
-    const id = item.dataset.id;
-    try {
-      if (target.dataset.memoryAction === "delete") {
-        await Store.deleteMemory(id);
-        await refreshMemories();
-      }
-      if (target.dataset.memoryAction === "pin") {
-        const memory = state.memories.find((m) => m.id === id);
-        if (memory) {
-          await Store.saveMemory({
-            id,
-            kind: memory.kind,
-            text: memory.text,
-            tags: memory.tags ?? [],
-            pinned: !memory.pinned,
-          });
-          await refreshMemories();
-        }
-      }
-    } catch (err) {
-      fail(err);
+    if (target.classList.contains("task__check")) {
+      // preventDefault keeps the checkbox from flipping itself, which would
+      // also fire change. The stored status is the only thing that toggles.
+      event.preventDefault();
+      const id = target.closest<HTMLElement>(".task")?.dataset.id;
+      if (id) void toggleTask(id);
+      return;
     }
+    const action = target.closest<HTMLElement>("[data-action]")?.dataset.action;
+    const id = target.closest<HTMLElement>(".task")?.dataset.id;
+    if (!id || !action) return;
+    if (action === "edit") openEdit(id);
+    if (action === "delete") void deleteTask(id);
+  });
+  $("#async-state").addEventListener("click", (event) => {
+    if ((event.target as HTMLElement).id === "retry-tasks") void refreshTasks(true);
   });
 
-  // Sync and settings.
+  $("#edit-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    void saveEdit();
+  });
+  $("#edit-cancel").addEventListener("click", () => closeEdit());
+  $("#edit-close").addEventListener("click", () => closeEdit());
+  $("#edit-date").addEventListener("input", updateEditPreview);
+  $("#edit-time").addEventListener("input", updateEditPreview);
+  $("#edit-remind-date").addEventListener("input", updateEditPreview);
+  $("#edit-remind-time").addEventListener("input", updateEditPreview);
+
   $("#sync-button").addEventListener("click", () => void doSync());
-  $("#settings-button").addEventListener("click", () => openSettings());
-  $("#close-settings").addEventListener("click", () => ($("#settings") as HTMLDialogElement).close());
-  $("#settings-form").addEventListener("submit", () => void saveSettings());
-  $("#test-server").addEventListener("click", async () => {
-    const base = ($("#setting-server") as HTMLInputElement).value.trim();
-    const status = $("#server-status");
-    status.textContent = "连接中…";
-    try {
-      const health = await Cloud.testServer(base);
-      status.textContent = `${base} · 版本 ${health.version} · AI ${
-        health.ai ? "可用" : "未配置"
-      } · 语音 ${health.asr ? "可用" : "未配置"}`;
-    } catch (err) {
-      status.textContent = "连接失败：" + (err instanceof Error ? err.message : String(err));
-    }
+  $("#account-button").addEventListener("click", () => {
+    const open = Boolean($("#account-menu").hidden);
+    setMenu(open);
+    if (open) void refreshTelegram();
   });
-  $("#login").addEventListener("click", () => void authenticate("login"));
-  $("#register").addEventListener("click", () => void authenticate("register"));
-  $("#logout").addEventListener("click", async () => {
-    try {
-      state.auth = await Cloud.logout();
-      renderAccount();
-      toast("已退出登录，任务仍然在这台电脑上");
-    } catch (err) {
-      fail(err);
-    }
+  $("#telegram-connect").addEventListener("click", () => void connectTelegram());
+  $("#logout").addEventListener("click", () => void logout());
+  document.addEventListener("click", (event) => {
+    if (!(event.target as HTMLElement).closest(".account")) setMenu(false);
   });
-  $("#sync-now").addEventListener("click", () => void doSync());
 
-  // Keyboard: what a desktop app is expected to answer to.
+  $("#snackbar-action").addEventListener("click", () => {
+    const run = snackAction;
+    snackAction = null;
+    $("#snackbar").hidden = true;
+    if (run) run();
+  });
+
   document.addEventListener("keydown", (event) => {
     const meta = event.metaKey || event.ctrlKey;
     if (meta && event.key.toLowerCase() === "n") {
       event.preventDefault();
-      ($("#composer-input") as HTMLInputElement).focus();
+      if (document.body.dataset.screen === "home") ($("#composer-input") as HTMLInputElement).focus();
+      else loginServer().focus();
     }
     if (meta && event.shiftKey && event.key.toLowerCase() === "d") {
       event.preventDefault();
+      if (document.body.dataset.screen !== "home") return;
       void toggleRecording();
     }
-    if (event.key === "Escape" && recorder.isRecording) {
-      recorder.cancel();
+    if (event.key === "Escape") {
+      if (recorder.isRecording || state.composer === "requesting") {
+        recorder.cancel();
+        setComposerMode("idle");
+      } else if (!$("#account-menu").hidden) {
+        setMenu(false);
+      }
     }
   });
 
-  // Go events.
-  events.tasksChanged.on(() => void refreshTasks());
-  events.syncState.on(({ state: syncState, message }) => {
+  events.tasksChanged.on(() => {
+    if (document.body.dataset.screen === "home") void refreshTasks();
+  });
+  events.syncState.on(({ state: syncState }) => {
     state.syncState = syncState;
-    state.syncMessage = message ?? "";
     renderSync();
   });
-  events.focusComposer.on(() => ($("#composer-input") as HTMLInputElement).focus());
-  events.showView.on((view) => {
-    if (view === "list" || view === "board" || view === "memory") setView(view);
+  events.focusComposer.on(() => {
+    if (document.body.dataset.screen === "home") ($("#composer-input") as HTMLInputElement).focus();
+  });
+  events.reminderDue.on((notice) => {
+    const text = `${notice.title} ${notice.body}`.trim();
+    if (typeof Notification === "undefined") {
+      snackbar(text);
+      return;
+    }
+    const show = () => {
+      const n = new Notification(notice.title, { body: notice.body });
+      n.onclick = () => window.focus();
+    };
+    if (Notification.permission === "granted") {
+      show();
+      return;
+    }
+    if (Notification.permission !== "denied") {
+      void Notification.requestPermission().then((permission) => {
+        if (permission === "granted") show();
+        else snackbar(text);
+      });
+      return;
+    }
+    snackbar(text);
   });
 }
 
-async function authenticate(kind: "login" | "register") {
-  const email = ($("#auth-email") as HTMLInputElement).value.trim();
-  const password = ($("#auth-password") as HTMLInputElement).value;
-  const name = ($("#auth-name") as HTMLInputElement).value.trim();
-  if (!email || !password) {
-    toast("填一下邮箱和密码");
+let telegramPoll = 0;
+
+function renderTelegram(status: TelegramStatus) {
+  const button = $("#telegram-connect");
+  const label = $("#telegram-status");
+  if (status.linked) {
+    button.textContent = "断开 Telegram";
+    label.textContent = status.chat ? `已连接 @${status.chat}` : "已连接";
+    return;
+  }
+  button.textContent = "连接 Telegram";
+  label.textContent = status.url ? "打开 Telegram 点开始" : "";
+}
+
+async function refreshTelegram() {
+  if (!state.auth.signedIn) return;
+  try {
+    renderTelegram(await Cloud.telegramStatus());
+  } catch {
+    // The row stays usable; the next open tries again.
+  }
+}
+
+async function connectTelegram() {
+  if (!state.auth.signedIn) {
+    snackbar("先登录才能连接 Telegram");
     return;
   }
   try {
-    state.auth =
-      kind === "login" ? await Cloud.login(email, password) : await Cloud.register(email, password, name);
-    ($("#auth-password") as HTMLInputElement).value = "";
-    renderAccount();
-    await refreshAuth();
-    await refreshTasks();
-    await refreshMemories();
-    toast(kind === "login" ? "登录成功" : "账号已创建");
+    if ($("#telegram-connect").textContent === "断开 Telegram") {
+      await Cloud.telegramDisconnect();
+      window.clearInterval(telegramPoll);
+      renderTelegram({ linked: false });
+      snackbar("已断开 Telegram");
+      return;
+    }
+    const status = await Cloud.telegramConnect();
+    renderTelegram(status);
+    if (status.url) {
+      window.open(status.url, "_blank");
+      snackbar("在 Telegram 里点开始");
+      window.clearInterval(telegramPoll);
+      telegramPoll = window.setInterval(() => {
+        void Cloud.telegramStatus()
+          .then((next) => {
+            if (!next.linked) return;
+            window.clearInterval(telegramPoll);
+            renderTelegram(next);
+            snackbar("Telegram 已连接");
+          })
+          .catch(() => undefined);
+      }, 2000);
+      return;
+    }
+    snackbar(status.code ? `向机器人发送 /start ${status.code}` : "服务器还没有配置 Telegram");
   } catch (err) {
-    fail(err);
+    snackbar(humanize(err));
+    console.error(err);
   }
-}
-
-async function doSync() {
-  try {
-    state.auth = await Cloud.sync();
-    await refreshTasks();
-    toast("同步完成");
-  } catch (err) {
-    fail(err);
-  }
-  renderSync();
 }
 
 async function boot() {
+  fillIcons();
+  watchSystemTheme();
   wire();
+  $("#composer-hint").textContent = composerHint();
   try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (tz) await Store.setTimeZone(tz);
     state.settings = await Store.getSettings();
   } catch (err) {
     console.warn("settings", err);
   }
-  await refreshTasks();
-  setView("list");
-  await refreshAuth();
-  void refreshMemories();
+  try {
+    state.auth = await Cloud.state();
+  } catch (err) {
+    console.warn("auth", err);
+  }
+  if (state.auth.signedIn) await enterHome();
+  else showLogin();
 }
+
+// Screenshots drive transient states through this. It is not a control.
+const preview = {
+  theme(mode: "light" | "dark") {
+    forceTheme(mode);
+  },
+  recording(on: boolean) {
+    setComposerMode(on ? "recording" : "idle");
+    if (on) setLevels(0.72);
+  },
+  transcribing(on: boolean) {
+    setComposerMode(on ? "transcribing" : "idle");
+  },
+};
+(globalThis as unknown as { __togoPreview: typeof preview }).__togoPreview = preview;
 
 void boot();

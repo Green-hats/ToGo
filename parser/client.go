@@ -193,6 +193,14 @@ func ParseResult(content string, req shared.AnalyzeRequest) (shared.AnalyzeResul
 		if d.Title == "" {
 			continue // a draft without a title carries nothing
 		}
+		if !d.DueAt.IsZero() || !d.RemindAt.IsZero() {
+			// The model sometimes copies "下周五" into the title, or only
+			// strips "下周" and leaves "五". The same phrases the rules
+			// understand are not part of the task.
+			if cleaned := StripScheduleWords(d.Title); cleaned != "" {
+				d.Title = cleaned
+			}
+		}
 		if d.DueAt.IsZero() == false && d.DueAt.Before(now.Add(-365*24*time.Hour)) {
 			// A date the model misread, such as 1970: drop it rather than
 			// storing what the user never meant.

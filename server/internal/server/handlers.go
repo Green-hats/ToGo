@@ -165,9 +165,10 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 	user := authedUser(r)
 	ctx := r.Context()
 	now := s.now().UTC()
+	s.rememberTZ(r, user.ID)
 
-	// The server clock is authoritative for the cursor. A device whose clock
-	// runs ahead would otherwise skip what others wrote.
+	// Revisions are assigned here. The client's UpdatedAt is not a version:
+	// a skewed clock cannot overwrite a newer edit.
 	result := shared.PushResult{ServerTime: now}
 	for _, task := range req.Tasks {
 		task.Normalize()
@@ -175,44 +176,36 @@ func (s *Server) handlePush(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, shared.ErrCodeBadRequest, "任务缺少 id。")
 			return
 		}
-		if task.CreatedAt.IsZero() {
-			task.CreatedAt = now
-		}
-		if task.UpdatedAt.IsZero() {
-			task.UpdatedAt = now
-		}
-		applied, err := s.cfg.Store.UpsertTask(ctx, user.ID, task)
+		stored, applied, merged, err := s.cfg.Store.ApplyClientTask(ctx, user.ID, task)
 		if err != nil {
 			s.fail(w, "upsert task", err)
 			return
 		}
+		result.TaskResults = append(result.TaskResults, shared.RowResult{
+			ID: task.ID, Rev: stored.Rev, Applied: applied, Merged: merged, Task: &stored,
+		})
 		if applied {
 			result.TasksApplied++
 		} else {
-			// The cloud already had a newer edit; the next pull brings it back
-			// so that the device can adopt it.
 			result.TasksRejected = append(result.TasksRejected, task.ID)
 		}
 	}
 	for _, m := range req.Memories {
 		m.Text = strings.TrimSpace(m.Text)
-		if m.ID == "" || m.Text == "" {
+		if m.ID == "" || (m.Text == "" && !m.Deleted()) {
 			continue
 		}
 		if !m.Kind.Valid() {
 			m.Kind = shared.MemoryFact
 		}
-		if m.CreatedAt.IsZero() {
-			m.CreatedAt = now
-		}
-		if m.UpdatedAt.IsZero() {
-			m.UpdatedAt = now
-		}
-		applied, err := s.cfg.Store.UpsertMemory(ctx, user.ID, m)
+		stored, applied, merged, err := s.cfg.Store.ApplyClientMemory(ctx, user.ID, m)
 		if err != nil {
 			s.fail(w, "upsert memory", err)
 			return
 		}
+		result.MemoryResults = append(result.MemoryResults, shared.RowResult{
+			ID: m.ID, Rev: stored.Rev, Applied: applied, Merged: merged, Memory: &stored,
+		})
 		if applied {
 			result.MemoriesApplied++
 		} else {
@@ -233,15 +226,6 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	var since time.Time
-	if strings.TrimSpace(q.Since) != "" {
-		t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(q.Since))
-		if err != nil {
-			writeError(w, http.StatusBadRequest, shared.ErrCodeBadRequest, "同步游标格式不正确。")
-			return
-		}
-		since = t
-	}
 	limit := q.Limit
 	if limit <= 0 || limit > s.cfg.MaxPull {
 		limit = s.cfg.MaxPull
@@ -250,30 +234,22 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 	user := authedUser(r)
 	ctx := r.Context()
 	now := s.now().UTC()
+	s.rememberTZ(r, user.ID)
 
-	// One extra row tells whether more wait without guessing at the count.
-	tasks, err := s.cfg.Store.TasksSince(ctx, user.ID, since, limit+1)
+	tasks, memories, more, cursor, err := s.cfg.Store.ChangesSince(ctx, user.ID, q.SinceRev, limit)
 	if err != nil {
-		s.fail(w, "list tasks", err)
+		s.fail(w, "list changes", err)
 		return
 	}
-	memories, err := s.cfg.Store.MemoriesSince(ctx, user.ID, since, limit+1)
-	if err != nil {
-		s.fail(w, "list memories", err)
-		return
+	if tasks == nil {
+		tasks = []shared.Task{}
 	}
-	snap := shared.Snapshot{ServerTime: now, Tasks: []shared.Task{}, Memories: []shared.Memory{}}
-	if len(tasks) > limit {
-		snap.Tasks = tasks[:limit]
-		snap.MoreTasks = true
-	} else {
-		snap.Tasks = tasks
+	if memories == nil {
+		memories = []shared.Memory{}
 	}
-	if len(memories) > limit {
-		snap.Memories = memories[:limit]
-		snap.MoreMemories = true
-	} else {
-		snap.Memories = memories
+	snap := shared.Snapshot{
+		ServerTime: now, Cursor: cursor, Tasks: tasks, Memories: memories,
+		MoreTasks: more, MoreMemories: more,
 	}
 	writeJSON(w, http.StatusOK, snap)
 }
@@ -409,5 +385,3 @@ func subtleEqual(a, b string) bool {
 	}
 	return diff == 0
 }
-
-

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -50,6 +51,9 @@ type Settings struct {
 	ReminderMinutes int `json:"reminderMinutes"`
 	// Locale is the language the app speaks to the AI, such as "zh-Hans".
 	Locale string `json:"locale,omitempty"`
+	// TimeZone is the IANA zone the page reports, such as "Asia/Shanghai".
+	// Reminders are stored in UTC and stepped in this zone.
+	TimeZone string `json:"timeZone,omitempty"`
 }
 
 // defaultSettings is the app's behaviour before the user changes anything.
@@ -77,6 +81,7 @@ func newStore(path string) (*Store, error) {
 			BaseURL:   s.cfg.Server,
 			Token:     token,
 			UserAgent: "ToGo/" + mygo.App.Version(),
+			TZ:        s.cfg.TimeZone,
 		},
 		OnChange: func() { TasksChanged.Broadcast(mustCount(s.db)) },
 		OnState: func(state, message string) {
@@ -113,13 +118,60 @@ func (s *Store) GetSettings() Settings {
 	return s.cfg
 }
 
-// SaveSettings stores the settings, and re-points the sync engine at the new
-// cloud.
-func (s *Store) SaveSettings(cfg Settings) (Settings, error) {
-	cfg.Server = strings.TrimRight(strings.TrimSpace(cfg.Server), "/")
-	if cfg.Server != "" && !strings.HasPrefix(cfg.Server, "http://") && !strings.HasPrefix(cfg.Server, "https://") {
-		cfg.Server = "https://" + cfg.Server
+// errBadServerURL is what the settings screen shows for an address the app
+// cannot call.
+var errBadServerURL = errors.New("服务器地址需要是 http 或 https，例如 https://togo.example.com")
+
+// normalizeServerURL turns what the user typed into a cloud address.
+//
+// An empty string stays empty: the app then works only on this device, which
+// is the default. A host without a scheme is treated as https. A trailing
+// slash is removed so the client can append /healthz and /api/v1/... The host
+// is lowercased so the same server typed two ways does not look like a change.
+func normalizeServerURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
 	}
+	if strings.ContainsAny(raw, " \t\r\n\\") {
+		return "", errBadServerURL
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Hostname() == "" {
+		return "", errBadServerURL
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if (scheme != "http" && scheme != "https") || parsed.User != nil {
+		return "", errBadServerURL
+	}
+	parsed.Scheme = scheme
+	parsed.Host = strings.ToLower(parsed.Host)
+	parsed.Fragment = ""
+	parsed.RawQuery = ""
+	parsed.Opaque = ""
+	parsed.Path = strings.TrimRight(parsed.Path, "/")
+	parsed.RawPath = ""
+	return parsed.String(), nil
+}
+
+// SaveSettings stores the settings and, when the cloud address changed, points
+// the sync engine at it.
+//
+// A different address drops the session (token, account, cursor, last sync)
+// before the new address is published. Local tasks stay, including dirty
+// ones: this database is the user's copy, and deleting it would throw away
+// work that exists only here. Dirty rows upload after the next sign-in. Clean
+// rows are not pushed again unless the user edits them, so switching between
+// two populated servers can leave both histories side by side, merged by id.
+func (s *Store) SaveSettings(cfg Settings) (Settings, error) {
+	server, err := normalizeServerURL(cfg.Server)
+	if err != nil {
+		return Settings{}, err
+	}
+	cfg.Server = server
 	if cfg.SyncSeconds < 0 {
 		cfg.SyncSeconds = 0
 	}
@@ -128,27 +180,60 @@ func (s *Store) SaveSettings(cfg Settings) (Settings, error) {
 	}
 	raw, err := json.Marshal(cfg)
 	if err != nil {
-		return cfg, err
+		return Settings{}, err
 	}
-	if err := s.db.Set(SettingsKey, string(raw)); err != nil {
-		return cfg, err
+	body := string(raw)
+	save := func(changed bool) error {
+		if !changed {
+			return s.db.Set(SettingsKey, body)
+		}
+		return s.db.ReplaceMeta(map[string]string{SettingsKey: body}, syncpkg.SessionMetaKeys())
+	}
+	if s.eng == nil || s.eng.Client == nil {
+		if err := save(false); err != nil {
+			return Settings{}, err
+		}
+	} else if err := s.eng.SwitchServer(cfg.Server, save); err != nil {
+		return Settings{}, err
 	}
 	s.mu.Lock()
-	old := s.cfg
 	s.cfg = cfg
 	s.mu.Unlock()
-	if s.eng != nil {
-		s.eng.Client.BaseURL = cfg.Server
-		if old.Server != cfg.Server {
-			// A different cloud means a different account and a different
-			// cursor: the device signs out rather than pushing one account's
-			// data to another.
-			s.eng.Client.Token = ""
-			_ = s.db.Delete(syncpkg.TokenKey)
-			_ = s.db.Delete(syncpkg.CursorKey)
-		}
+	if s.eng != nil && s.eng.Client != nil && cfg.TimeZone != "" {
+		s.eng.Client.SetTZ(cfg.TimeZone)
 	}
 	return cfg, nil
+}
+
+// SetTimeZone records the zone the page resolved, and sends it on the next
+// sync so the server steps repeating reminders in that zone.
+func (s *Store) SetTimeZone(tz string) error {
+	tz = strings.TrimSpace(tz)
+	if tz == "" {
+		return nil
+	}
+	if _, err := time.LoadLocation(tz); err != nil {
+		return nil
+	}
+	s.mu.Lock()
+	if s.cfg.TimeZone == tz {
+		s.mu.Unlock()
+		if s.eng != nil && s.eng.Client != nil {
+			s.eng.Client.SetTZ(tz)
+		}
+		return nil
+	}
+	s.cfg.TimeZone = tz
+	cfg := s.cfg
+	s.mu.Unlock()
+	if s.eng != nil && s.eng.Client != nil {
+		s.eng.Client.SetTZ(tz)
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	return s.db.Set(SettingsKey, string(raw))
 }
 
 // ---- Tasks ----
@@ -383,10 +468,14 @@ func (s *Store) Parse(ctx context.Context, text string) (shared.AnalyzeResult, e
 	if text == "" {
 		return shared.AnalyzeResult{}, errors.New("先写点什么，或者按麦克风说话")
 	}
+	tz := s.GetSettings().TimeZone
+	if tz == "" {
+		tz = localZone()
+	}
 	req := shared.AnalyzeRequest{
 		Text:   text,
 		Now:    time.Now(),
-		TZ:     localZone(),
+		TZ:     tz,
 		Locale: s.GetSettings().Locale,
 		Source: "text",
 	}
@@ -430,18 +519,19 @@ func (s *Store) CreateDrafts(ctx context.Context, drafts []shared.Draft, memorie
 			continue
 		}
 		task := shared.Task{
-			ID:        newID(),
-			Title:     draft.Title,
-			Notes:     draft.Notes,
-			Status:    draft.Status,
-			Priority:  draft.Priority,
-			DueAt:     draft.DueAt,
-			RemindAt:  draft.RemindAt,
-			Tags:      draft.Tags,
-			List:      draft.List,
-			Source:    draft.Source,
-			CreatedAt: now,
-			UpdatedAt: now,
+			ID:           newID(),
+			Title:        draft.Title,
+			Notes:        draft.Notes,
+			Status:       draft.Status,
+			Priority:     draft.Priority,
+			DueAt:        draft.DueAt,
+			RemindAt:     draft.RemindAt,
+			RemindRepeat: draft.RemindRepeat,
+			Tags:         draft.Tags,
+			List:         draft.List,
+			Source:       draft.Source,
+			CreatedAt:    now,
+			UpdatedAt:    now,
 		}
 		if task.List == "" {
 			task.List = s.GetSettings().DefaultList

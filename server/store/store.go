@@ -68,7 +68,9 @@ CREATE TABLE IF NOT EXISTS users (
 	email        TEXT NOT NULL UNIQUE COLLATE NOCASE,
 	name         TEXT NOT NULL DEFAULT '',
 	password_hash TEXT NOT NULL,
-	created_at   INTEGER NOT NULL
+	created_at   INTEGER NOT NULL,
+	tz           TEXT NOT NULL DEFAULT '',
+	next_rev     INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS tokens (
@@ -89,6 +91,8 @@ CREATE TABLE IF NOT EXISTS tasks (
 	priority   INTEGER NOT NULL DEFAULT 0,
 	due_at     INTEGER NOT NULL DEFAULT 0,
 	remind_at  INTEGER NOT NULL DEFAULT 0,
+	remind_repeat TEXT NOT NULL DEFAULT '',
+	remind_resume_at INTEGER NOT NULL DEFAULT 0,
 	tags       TEXT NOT NULL DEFAULT '',
 	list       TEXT NOT NULL DEFAULT '',
 	done_at    INTEGER NOT NULL DEFAULT 0,
@@ -96,9 +100,12 @@ CREATE TABLE IF NOT EXISTS tasks (
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL,
 	deleted_at INTEGER NOT NULL DEFAULT 0,
+	rev        INTEGER NOT NULL DEFAULT 0,
+	field_revs TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (user_id, id)
 );
 CREATE INDEX IF NOT EXISTS tasks_updated ON tasks(user_id, updated_at);
+CREATE INDEX IF NOT EXISTS tasks_remind ON tasks(remind_at) WHERE remind_at > 0 AND deleted_at = 0;
 
 CREATE TABLE IF NOT EXISTS memories (
 	user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -110,6 +117,8 @@ CREATE TABLE IF NOT EXISTS memories (
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL,
 	deleted_at INTEGER NOT NULL DEFAULT 0,
+	rev        INTEGER NOT NULL DEFAULT 0,
+	field_revs TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (user_id, id)
 );
 CREATE INDEX IF NOT EXISTS memories_updated ON memories(user_id, updated_at);
@@ -121,9 +130,105 @@ CREATE TABLE IF NOT EXISTS usage (
 	n       INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (user_id, day, kind)
 );
+
+CREATE TABLE IF NOT EXISTS meta (
+	key   TEXT PRIMARY KEY,
+	value TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS telegram_links (
+	user_id    TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+	chat_id    INTEGER NOT NULL UNIQUE,
+	username   TEXT NOT NULL DEFAULT '',
+	linked_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS telegram_codes (
+	code       TEXT PRIMARY KEY,
+	user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS telegram_pending (
+	chat_id    INTEGER PRIMARY KEY,
+	user_id    TEXT NOT NULL,
+	action     TEXT NOT NULL,
+	task_id    TEXT NOT NULL,
+	expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS telegram_updates (
+	update_id INTEGER PRIMARY KEY,
+	seen_at   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reminder_fires (
+	user_id    TEXT NOT NULL,
+	task_id    TEXT NOT NULL,
+	occurrence INTEGER NOT NULL,
+	sent       INTEGER NOT NULL DEFAULT 0,
+	fired_at   INTEGER NOT NULL,
+	PRIMARY KEY (user_id, task_id, occurrence)
+);
 `
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("store: migrate: %w", err)
+	}
+	// Databases created before reminders shipped need the new columns.
+	// A fresh database already has them, and adding twice is not an error
+	// we surface: the column check skips that.
+	alters := []struct{ table, column, decl string }{
+		{"users", "tz", "TEXT NOT NULL DEFAULT ''"},
+		{"users", "next_rev", "INTEGER NOT NULL DEFAULT 1"},
+		{"tasks", "remind_repeat", "TEXT NOT NULL DEFAULT ''"},
+		{"tasks", "remind_resume_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"tasks", "rev", "INTEGER NOT NULL DEFAULT 0"},
+		{"tasks", "field_revs", "TEXT NOT NULL DEFAULT ''"},
+		{"memories", "rev", "INTEGER NOT NULL DEFAULT 0"},
+		{"memories", "field_revs", "TEXT NOT NULL DEFAULT ''"},
+	}
+	for _, alt := range alters {
+		if err := s.addColumn(ctx, alt.table, alt.column, alt.decl); err != nil {
+			return err
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS tasks_rev ON tasks(user_id, rev)`); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS memories_rev ON memories(user_id, rev)`); err != nil {
+		return err
+	}
+	if err := s.backfillRevs(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+// addColumn adds a column when an older database does not have it yet.
+func (s *Store) addColumn(ctx context.Context, table, column, decl string) error {
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return fmt.Errorf("store: migrate %s: %w", table, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `ALTER TABLE `+table+` ADD COLUMN `+column+` `+decl)
+	if err != nil {
+		return fmt.Errorf("store: add %s.%s: %w", table, column, err)
 	}
 	return nil
 }
@@ -245,39 +350,20 @@ func (s *Store) DeleteUserTokens(ctx context.Context, userID, keep string) error
 
 // ---- Tasks ----
 
-// UpsertTask stores a task if it is newer than the stored one. stored reports
-// whether the row went in; applied is false when the store already had a newer
-// version, which the caller reports as a conflict.
+// UpsertTask stores a task written by the server itself (a migration helper,
+// a test, or a caller that already holds the whole row). It replaces the
+// content and assigns a new revision. A client's push uses ApplyClientTask,
+// which checks the base revision instead of the client's clock.
 func (s *Store) UpsertTask(ctx context.Context, userID string, t shared.Task) (applied bool, err error) {
-	if t.ID == "" {
-		return false, errors.New("store: task has no id")
-	}
-	res, err := s.db.ExecContext(ctx, `
-INSERT INTO tasks (user_id, id, title, notes, status, priority, due_at, remind_at, tags, list, done_at, source, created_at, updated_at, deleted_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(user_id, id) DO UPDATE SET
-	title = excluded.title, notes = excluded.notes, status = excluded.status,
-	priority = excluded.priority, due_at = excluded.due_at, remind_at = excluded.remind_at,
-	tags = excluded.tags, list = excluded.list, done_at = excluded.done_at, source = excluded.source,
-	created_at = excluded.created_at, updated_at = excluded.updated_at, deleted_at = excluded.deleted_at
-WHERE excluded.updated_at > tasks.updated_at`,
-		userID, t.ID, t.Title, t.Notes, string(t.Status), int(t.Priority), millis(t.DueAt), millis(t.RemindAt),
-		strings.Join(t.Tags, "\x1f"), t.List, millis(t.DoneAt), t.Source, millis(t.CreatedAt), millis(t.UpdatedAt), millis(t.DeletedAt))
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	return n > 0, nil
+	_, err = s.WriteTask(ctx, userID, t, nil)
+	return err == nil, err
 }
 
 // TasksSince returns a user's tasks whose UpdatedAt is at or after since, at
 // most limit rows. A zero since returns everything from the beginning.
 func (s *Store) TasksSince(ctx context.Context, userID string, since time.Time, limit int) ([]shared.Task, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, title, notes, status, priority, due_at, remind_at, tags, list, done_at, source, created_at, updated_at, deleted_at
+SELECT id, title, notes, status, priority, due_at, remind_at, remind_repeat, tags, list, done_at, source, created_at, updated_at, deleted_at, rev
 FROM tasks WHERE user_id = ? AND updated_at >= ?
 ORDER BY updated_at, id LIMIT ?`, userID, millis(since), limit)
 	if err != nil {
@@ -298,7 +384,7 @@ ORDER BY updated_at, id LIMIT ?`, userID, millis(since), limit)
 // TaskByID returns one task, tombstones included.
 func (s *Store) TaskByID(ctx context.Context, userID, id string) (shared.Task, error) {
 	row := s.db.QueryRowContext(ctx, `
-SELECT id, title, notes, status, priority, due_at, remind_at, tags, list, done_at, source, created_at, updated_at, deleted_at
+SELECT id, title, notes, status, priority, due_at, remind_at, remind_repeat, tags, list, done_at, source, created_at, updated_at, deleted_at, rev
 FROM tasks WHERE user_id = ? AND id = ?`, userID, id)
 	return scanTask(row)
 }
@@ -309,9 +395,9 @@ func scanTask(row scanner) (shared.Task, error) {
 	var t shared.Task
 	var status, tags, source string
 	var priority int
-	var due, remind, done, updated, created, deleted int64
-	err := row.Scan(&t.ID, &t.Title, &t.Notes, &status, &priority, &due, &remind, &tags, &t.List,
-		&done, &source, &created, &updated, &deleted)
+	var due, remind, done, updated, created, deleted, rev int64
+	err := row.Scan(&t.ID, &t.Title, &t.Notes, &status, &priority, &due, &remind, &t.RemindRepeat, &tags, &t.List,
+		&done, &source, &created, &updated, &deleted, &rev)
 	if err != nil {
 		return shared.Task{}, err
 	}
@@ -324,6 +410,7 @@ func scanTask(row scanner) (shared.Task, error) {
 	t.CreatedAt = fromMillis(created)
 	t.UpdatedAt = fromMillis(updated)
 	t.DeletedAt = fromMillis(deleted)
+	t.Rev = rev
 	if tags != "" {
 		t.Tags = strings.Split(tags, "\x1f")
 	}
@@ -332,34 +419,17 @@ func scanTask(row scanner) (shared.Task, error) {
 
 // ---- Memories ----
 
-// UpsertMemory stores a memory if it is newer than the stored one.
+// UpsertMemory stores a memory written by the server itself. A client's push
+// uses ApplyClientMemory.
 func (s *Store) UpsertMemory(ctx context.Context, userID string, m shared.Memory) (applied bool, err error) {
-	if m.ID == "" {
-		return false, errors.New("store: memory has no id")
-	}
-	res, err := s.db.ExecContext(ctx, `
-INSERT INTO memories (user_id, id, kind, text, tags, pinned, created_at, updated_at, deleted_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(user_id, id) DO UPDATE SET
-	kind = excluded.kind, text = excluded.text, tags = excluded.tags, pinned = excluded.pinned,
-	created_at = excluded.created_at, updated_at = excluded.updated_at, deleted_at = excluded.deleted_at
-WHERE excluded.updated_at > memories.updated_at`,
-		userID, m.ID, string(m.Kind), m.Text, strings.Join(m.Tags, "\x1f"), boolInt(m.Pinned),
-		millis(m.CreatedAt), millis(m.UpdatedAt), millis(m.DeletedAt))
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	return n > 0, nil
+	_, err = s.WriteMemory(ctx, userID, m, nil)
+	return err == nil, err
 }
 
 // MemoriesSince returns a user's memories whose UpdatedAt is at or after since.
 func (s *Store) MemoriesSince(ctx context.Context, userID string, since time.Time, limit int) ([]shared.Memory, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, kind, text, tags, pinned, created_at, updated_at, deleted_at
+SELECT id, kind, text, tags, pinned, created_at, updated_at, deleted_at, rev
 FROM memories WHERE user_id = ? AND updated_at >= ?
 ORDER BY updated_at, id LIMIT ?`, userID, millis(since), limit)
 	if err != nil {
@@ -381,8 +451,8 @@ func scanMemory(row scanner) (shared.Memory, error) {
 	var m shared.Memory
 	var kind, tags string
 	var pinned int
-	var created, updated, deleted int64
-	if err := row.Scan(&m.ID, &kind, &m.Text, &tags, &pinned, &created, &updated, &deleted); err != nil {
+	var created, updated, deleted, rev int64
+	if err := row.Scan(&m.ID, &kind, &m.Text, &tags, &pinned, &created, &updated, &deleted, &rev); err != nil {
 		return shared.Memory{}, err
 	}
 	m.Kind = shared.MemoryKind(kind)
@@ -390,6 +460,7 @@ func scanMemory(row scanner) (shared.Memory, error) {
 	m.CreatedAt = fromMillis(created)
 	m.UpdatedAt = fromMillis(updated)
 	m.DeletedAt = fromMillis(deleted)
+	m.Rev = rev
 	if tags != "" {
 		m.Tags = strings.Split(tags, "\x1f")
 	}

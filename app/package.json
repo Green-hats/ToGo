@@ -13,6 +13,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@material/material-color-utilities": "^0.4.0",
     "mygo-runtime": "^0.11.1"
   },
   "devDependencies": {

@@ -5,7 +5,10 @@
 // Everything is plain net/http and database/sql so that it deploys as one
 // static binary with one SQLite file beside it:
 //
-//	togo-server -addr :8080 -db /var/lib/togo/togo.db
+//	togo-server -config /etc/togo/togo.yaml
+//
+// With no config file, the same settings still come from flags and the
+// environment.
 package server
 
 import (
@@ -17,8 +20,8 @@ import (
 	"strings"
 	"time"
 
-	"togo/server/internal/auth"
 	"togo/server/internal/asr"
+	"togo/server/internal/auth"
 	"togo/server/store"
 	"togo/shared"
 )
@@ -51,6 +54,12 @@ type Config struct {
 	Logger *slog.Logger
 	// Now returns the current time, which tests fix.
 	Now func() time.Time
+	// TelegramToken is the bot token. Empty leaves linking unavailable.
+	TelegramToken string
+	// BotUsername returns the bot's username without "@", for the deep link.
+	// Nil means the link response has a code and no URL until the poller has
+	// cached the name.
+	BotUsername func(ctx context.Context) (string, error)
 }
 
 // Analyzer turns text into tasks.
@@ -127,6 +136,10 @@ func (s *Server) routes() {
 
 	s.mux.HandleFunc("POST /api/v1/ai/analyze", s.auth(s.handleAnalyze))
 	s.mux.HandleFunc("POST /api/v1/asr/transcribe", s.auth(s.handleTranscribe))
+
+	s.mux.HandleFunc("POST /api/v1/telegram/link", s.auth(s.handleTelegramConnect))
+	s.mux.HandleFunc("GET /api/v1/telegram/link", s.auth(s.handleTelegramStatus))
+	s.mux.HandleFunc("DELETE /api/v1/telegram/link", s.auth(s.handleTelegramDisconnect))
 }
 
 // user is what the auth middleware puts in the request's context.

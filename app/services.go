@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -31,6 +30,17 @@ type SyncStatus struct {
 
 // SyncState carries the engine's state to the page.
 var SyncState = mygo.NewEvent[SyncStatus]("sync-state")
+
+// ReminderNotice is a reminder the page shows when the system notification
+// API is not available. The Go side emits it once per occurrence.
+type ReminderNotice struct {
+	Title  string `json:"title"`
+	Body   string `json:"body"`
+	TaskID string `json:"taskId"`
+}
+
+// ReminderDue is the web-notification fallback for a due reminder.
+var ReminderDue = mygo.NewEvent[ReminderNotice]("reminder-due")
 
 // TranscriptResult is what speech recognition produced.
 type TranscriptResult struct {
@@ -97,24 +107,31 @@ func (c *Cloud) State(ctx context.Context) AuthState {
 // Register creates an account on the configured cloud and signs in.
 func (c *Cloud) Register(ctx context.Context, email, password, name string) (AuthState, error) {
 	engine := c.store.eng
-	if engine.Client.BaseURL == "" {
+	base := engine.Client.URL()
+	if base == "" {
 		return AuthState{}, errors.New("先在设置里填写服务器地址")
 	}
+	gen := engine.Generation()
 	session, err := engine.Client.Register(ctx, shared.RegisterRequest{
 		Email: email, Password: password, Name: name,
 	})
 	if err != nil {
 		return AuthState{}, err
 	}
-	return c.signIn(ctx, session)
+	if err := engine.SignInOn(session, gen, base); err != nil {
+		return AuthState{}, err
+	}
+	return c.afterSignIn(ctx)
 }
 
 // Login signs in to an existing account.
 func (c *Cloud) Login(ctx context.Context, email, password string) (AuthState, error) {
 	engine := c.store.eng
-	if engine.Client.BaseURL == "" {
+	base := engine.Client.URL()
+	if base == "" {
 		return AuthState{}, errors.New("先在设置里填写服务器地址")
 	}
+	gen := engine.Generation()
 	host, _ := os.Hostname()
 	session, err := engine.Client.Login(ctx, shared.LoginRequest{
 		Email: email, Password: password, Device: "ToGo · " + host,
@@ -122,14 +139,14 @@ func (c *Cloud) Login(ctx context.Context, email, password string) (AuthState, e
 	if err != nil {
 		return AuthState{}, err
 	}
-	return c.signIn(ctx, session)
-}
-
-// signIn stores the session and does the first sync.
-func (c *Cloud) signIn(ctx context.Context, session shared.Session) (AuthState, error) {
-	if err := c.store.eng.SignIn(session); err != nil {
+	if err := engine.SignInOn(session, gen, base); err != nil {
 		return AuthState{}, err
 	}
+	return c.afterSignIn(ctx)
+}
+
+// afterSignIn runs the first sync after a session has been stored.
+func (c *Cloud) afterSignIn(ctx context.Context) (AuthState, error) {
 	// The first sync uploads what this device already had, which is how a
 	// list made offline before signing in reaches the cloud.
 	vctx, cancel := context.WithTimeout(ctx, 60*time.Second)
@@ -154,7 +171,7 @@ func (c *Cloud) Logout(ctx context.Context) (AuthState, error) {
 // Sync pushes and pulls now, and returns the state afterwards.
 func (c *Cloud) Sync(ctx context.Context) (AuthState, error) {
 	engine := c.store.eng
-	if engine.Client.BaseURL == "" {
+	if engine.Client.URL() == "" {
 		return AuthState{}, errors.New("没有配置服务器，这个设备只在本地工作")
 	}
 	if !engine.LoadState(ctx).SignedIn {
@@ -170,16 +187,42 @@ func (c *Cloud) Sync(ctx context.Context) (AuthState, error) {
 	return state, nil
 }
 
-// TestServer asks the configured cloud whether it is up and what it can do.
+// TelegramConnect asks the cloud for a one-time Telegram deep link.
+func (c *Cloud) TelegramConnect(ctx context.Context) (shared.TelegramStatus, error) {
+	if !c.store.SignedIn() {
+		return shared.TelegramStatus{}, errors.New("先登录才能连接 Telegram")
+	}
+	return c.store.eng.Client.TelegramConnect(ctx)
+}
+
+// TelegramStatus reports whether the account is linked to a chat.
+func (c *Cloud) TelegramStatus(ctx context.Context) (shared.TelegramStatus, error) {
+	if !c.store.SignedIn() {
+		return shared.TelegramStatus{}, nil
+	}
+	return c.store.eng.Client.TelegramStatus(ctx)
+}
+
+// TelegramDisconnect forgets the linked chat.
+func (c *Cloud) TelegramDisconnect(ctx context.Context) error {
+	if !c.store.SignedIn() {
+		return errors.New("还没有登录")
+	}
+	return c.store.eng.Client.TelegramDisconnect(ctx)
+}
+
+// TestServer asks a cloud whether it is up and what it can do, without saving
+// the address or touching the signed-in session. It uses the same rules as
+// SaveSettings, then calls GET /healthz.
 func (c *Cloud) TestServer(ctx context.Context, baseURL string) (shared.Health, error) {
-	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if baseURL == "" {
+	normalized, err := normalizeServerURL(baseURL)
+	if err != nil {
+		return shared.Health{}, err
+	}
+	if normalized == "" {
 		return shared.Health{}, errors.New("先填写服务器地址")
 	}
-	if !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
-		baseURL = "https://" + baseURL
-	}
-	client := &syncpkg.Client{BaseURL: baseURL, UserAgent: "ToGo/" + version()}
+	client := &syncpkg.Client{BaseURL: normalized, UserAgent: "ToGo/" + version()}
 	return client.Health(ctx)
 }
 
@@ -253,4 +296,3 @@ func (v *Voice) Available(ctx context.Context) bool {
 }
 
 // ---- Reminders ----
-

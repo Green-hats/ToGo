@@ -94,6 +94,13 @@ func (c *Client) Name() string {
 // DeepSeek's API decides the language from the audio, so language is ignored
 // there; an OpenAI-compatible endpoint is given it as a hint.
 func (c *Client) Transcribe(ctx context.Context, wav []byte, language string) (Result, error) {
+	return c.TranscribeNamed(ctx, "speech.wav", wav, language)
+}
+
+// TranscribeNamed uploads audio under filename. Telegram voice notes are
+// Ogg/Opus; the extension is what an OpenAI-compatible endpoint uses to pick
+// a decoder, so the caller passes the name the file actually has.
+func (c *Client) TranscribeNamed(ctx context.Context, filename string, wav []byte, language string) (Result, error) {
 	if !c.cfg.Enabled() {
 		return Result{}, ErrNotConfigured
 	}
@@ -105,10 +112,13 @@ func (c *Client) Transcribe(ctx context.Context, wav []byte, language string) (R
 	if len(wav) > 8<<20 {
 		return Result{}, errors.New("asr: the recording is over the 8 MiB limit")
 	}
+	if strings.TrimSpace(filename) == "" {
+		filename = "speech.wav"
+	}
 
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
-	part, err := mw.CreateFormFile("file", "speech.wav")
+	part, err := mw.CreateFormFile("file", filename)
 	if err != nil {
 		return Result{}, err
 	}

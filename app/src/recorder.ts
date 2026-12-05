@@ -17,6 +17,22 @@ export interface RecorderEvents {
   onDone?: (samples: Int16Array, seconds: number) => void;
 }
 
+function micError(err: unknown): string {
+  const name = err instanceof DOMException ? err.name : "";
+  if (name === "NotAllowedError" || name === "SecurityError") {
+    return "没有麦克风权限。请在系统设置里允许 ToGo 使用麦克风。";
+  }
+  if (
+    name === "NotFoundError" ||
+    name === "OverconstrainedError" ||
+    name === "NotReadableError" ||
+    name === "AbortError"
+  ) {
+    return "没有可用的麦克风。";
+  }
+  return "打不开麦克风，请检查设备后重试。";
+}
+
 const TARGET_RATE = 16000;
 const MAX_SECONDS = 120;
 
@@ -54,21 +70,18 @@ export class Recorder {
     if (this.state === "recording" || this.state === "requesting") return;
     this.setState("requesting");
     try {
+      // Hints, not requirements: an exact channel count throws
+      // OverconstrainedError on machines that have no matching device.
       this.stream = await navigator.mediaDevices.getUserMedia({
         audio: {
-          channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
+          echoCancellation: { ideal: true },
+          noiseSuppression: { ideal: true },
+          autoGainControl: { ideal: true },
         },
       });
     } catch (err) {
       this.setState("idle");
-      const message =
-        err instanceof DOMException && err.name === "NotAllowedError"
-          ? "没有麦克风权限：在系统设置 › 隐私与安全性 › 麦克风里允许 ToGo。"
-          : "打不开麦克风：" + String(err);
-      this.events.onError?.(message);
+      this.events.onError?.(micError(err));
       return;
     }
 
@@ -131,7 +144,8 @@ export class Recorder {
       this.setState("idle");
       this.events.onDone?.(pcm, seconds);
     } catch (err) {
-      this.events.onError?.("处理录音失败：" + String(err));
+      console.error(err);
+      this.events.onError?.("处理录音失败，请再试一次。");
       this.setState("idle");
     }
   }

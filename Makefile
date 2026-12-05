@@ -3,7 +3,7 @@
 #	make test      run every module's tests
 #	make check     tests, vet and the frontend's type check
 #	make dev       run the desktop app, with live reload
-#	make server    run the cloud on :8080, with a local database
+#	make server    run the cloud on :8080; uses server/togo.yaml or server/config.yaml when present
 #	make build     package the app
 
 GO ?= go

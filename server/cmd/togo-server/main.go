@@ -1,124 +1,175 @@
 // Command togo-server is the ToGo cloud: accounts, sync, AI analysis and
 // speech recognition behind one small binary.
 //
-//	togo-server -addr :8080 -db ./togo.db
+//	togo-server -config /etc/togo/togo.yaml
 //
-// The environment, or the flags of the same names, configure the upstreams:
+// Settings live in that YAML file. -config chooses it; without the flag the
+// working directory's togo.yaml is used, or config.yaml if only that one
+// exists. When neither file exists the process starts from flags and the
+// environment, as it did before the file was introduced.
 //
-//	TOGO_AI_BASE_URL     https://api.deepseek.com   (any OpenAI-compatible API)
-//	TOGO_AI_API_KEY      the key for that endpoint
-//	TOGO_AI_MODEL        deepseek-flash
-//	TOGO_ASR_BASE_URL    https://api.deepseek.com   (DeepSeek ASR, or OpenAI-compatible)
-//	TOGO_ASR_API_KEY     the key for that endpoint
-//	TOGO_ASR_MODEL       whisper-1, for an OpenAI-compatible endpoint only
-//	TOGO_ASR_PROTOCOL    deepseek (the default) or openai
-//
-// With no AI endpoint the server still parses text, with its rule-based
-// fallback; with no ASR endpoint the app's voice button reports that the
-// server cannot transcribe.
+// A flag that was actually passed wins over the environment, and a set
+// TOGO_* variable wins over the file. ${VAR} inside the file reads the
+// environment, so API keys need not be written down. See togo.example.yaml.
 package main
 
 import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
 	"togo/parser"
-	"togo/server/internal/asr"
 	"togo/server/internal/auth"
+	"togo/server/internal/config"
+	"togo/server/internal/intake"
+	"togo/server/internal/provider"
+	"togo/server/internal/remind"
 	"togo/server/internal/server"
+	"togo/server/internal/telegram"
 	"togo/server/store"
 )
 
 func main() {
-	var (
-		addr        = flag.String("addr", env("TOGO_ADDR", ":8080"), "address to listen on")
-		dbPath      = flag.String("db", env("TOGO_DB", "togo.db"), "path of the SQLite database")
-		secret      = flag.String("secret", env("TOGO_SECRET", ""), "secret that signs tokens; generated when empty")
-		allowSignup = flag.Bool("open-signup", envBool("TOGO_OPEN_SIGNUP", false), "let anyone create an account")
-		signupToken = flag.String("signup-token", env("TOGO_SIGNUP_TOKEN", ""), "token a registration must carry")
-		aiBase      = flag.String("ai-base-url", env("TOGO_AI_BASE_URL", "https://api.deepseek.com"), "OpenAI-compatible API root for the analyzer")
-		aiKey       = flag.String("ai-key", env("TOGO_AI_API_KEY", ""), "key for the analyzer")
-		aiModel     = flag.String("ai-model", env("TOGO_AI_MODEL", "deepseek-flash"), "model for the analyzer")
-		asrBase     = flag.String("asr-base-url", env("TOGO_ASR_BASE_URL", "https://api.deepseek.com"), "speech-to-text API root")
-		asrKey      = flag.String("asr-key", env("TOGO_ASR_API_KEY", ""), "key for the speech-to-text API")
-		asrModel    = flag.String("asr-model", env("TOGO_ASR_MODEL", ""), "transcription model, for an OpenAI-compatible endpoint")
-		asrProtocol = flag.String("asr-protocol", env("TOGO_ASR_PROTOCOL", "deepseek"), "deepseek or openai")
-		aiPerDay    = flag.Int("ai-per-day", envInt("TOGO_AI_PER_DAY", 200), "AI analyses one account may make a day")
-		asrPerDay   = flag.Int("asr-per-day", envInt("TOGO_ASR_PER_DAY", 200), "transcriptions one account may make a day")
-	)
-	flag.Parse()
-
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(log)
 
-	db, err := store.Open(*dbPath)
+	inv, err := config.ParseArgs(os.Args[1:])
 	if err != nil {
-		log.Error("open the database", "path", *dbPath, "err", err)
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		// Flag errors are already written with the usage. Repeating the
+		// message puts it after that usage, where it is easier to see, and
+		// covers the errors ParseArgs reports itself.
+		fmt.Fprintf(os.Stderr, "%s\n", err)
+		os.Exit(2)
+	}
+
+	settings, err := config.Load(config.Source{
+		Path:   inv.ConfigPath,
+		Lookup: os.LookupEnv,
+		Flags:  inv.Flags,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s\n", err)
+		os.Exit(2)
+	}
+	if settings.LoadedFrom != "" {
+		log.Info("config", "file", settings.LoadedFrom)
+	}
+	for _, note := range settings.Notes {
+		if note.Warn {
+			log.Warn(note.Text)
+			continue
+		}
+		log.Info(note.Text)
+	}
+
+	db, err := store.Open(settings.DB)
+	if err != nil {
+		log.Error("open the database", "path", settings.DB, "err", err)
 		os.Exit(1)
 	}
 	defer db.Close()
 
-	if *secret == "" {
-		// A secret that changes on every restart would invalidate sessions;
-		// keep the generated one in the database's directory.
-		*secret = env("TOGO_SECRET", "")
-	}
-	if *secret == "" {
-		*secret = auth.NewID(32)
-		log.Warn("no TOGO_SECRET set: generating one for this run, so tokens do not survive a restart")
-	}
-
-	// The AI key falls back to the ASR key and the other way around: a
-	// deployment usually has one DeepSeek key for both.
-	if *aiKey == "" {
-		*aiKey = *asrKey
-	}
-	if *asrKey == "" {
-		*asrKey = *aiKey
+	secret := settings.Secret
+	if secret == "" {
+		// A secret that changes on every restart invalidates sessions, so an
+		// operator who wants tokens to survive sets one. Generating is still
+		// better than refusing to boot a fresh deployment.
+		secret = auth.NewID(32)
+		log.Warn("no secret set: generating one for this run, so tokens do not survive a restart")
 	}
 
 	cfg := server.Config{
 		Store:               db,
-		Secret:              *secret,
-		AllowSignup:         *allowSignup,
-		SignupToken:         *signupToken,
-		MaxAnalyzePerDay:    *aiPerDay,
-		MaxTranscribePerDay: *asrPerDay,
+		Secret:              secret,
+		AllowSignup:         settings.AllowSignup,
+		SignupToken:         settings.SignupToken,
+		MaxAnalyzePerDay:    settings.AIPerDay,
+		MaxTranscribePerDay: settings.ASRPerDay,
 		Logger:              log,
-	}
-	// Without a key the analyzer still answers, with the rule-based parser,
-	// which gives the app something useful before a key is set up.
-	if strings.TrimSpace(*aiBase) != "" && *aiKey != "" {
-		cfg.AI = parser.New(parser.Config{BaseURL: *aiBase, APIKey: *aiKey, Model: *aiModel})
-		log.Info("analyzer", "model", *aiModel, "endpoint", *aiBase)
-	} else {
-		cfg.AI = parser.NewFallback(time.Local)
-		log.Warn("no AI key: text is parsed with the rule-based fallback, not a model")
-	}
-	if *asrKey != "" {
-		cfg.ASR = asr.New(asr.Config{
-			BaseURL: *asrBase, APIKey: *asrKey, Model: *asrModel, Protocol: *asrProtocol,
-		})
+		TelegramToken:       settings.Telegram.Token,
 	}
 
-	if cfg.ASR == nil {
-		log.Warn("no ASR key: voice input will be unavailable")
+	analyzer, err := provider.NewAI(settings.AI)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "config: ai: %s\n", err)
+		os.Exit(2)
+	}
+	if analyzer == nil {
+		cfg.AI = parser.NewFallback(time.Local)
+		if settings.AI.Provider == provider.ProviderNone {
+			log.Info("analyzer", "provider", provider.ProviderNone, "parser", "rule-based")
+		} else {
+			log.Warn("no AI key: text is parsed with the rule-based fallback, not a model")
+		}
 	} else {
-		log.Info("transcriber", "endpoint", *asrBase, "protocol", *asrProtocol, "model", *asrModel)
+		cfg.AI = analyzer
+		log.Info("analyzer", "provider", settings.AI.Provider, "model", analyzer.Name(), "endpoint", settings.AI.BaseURL)
+	}
+
+	transcriber, err := provider.NewASR(settings.ASR)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "config: asr: %s\n", err)
+		os.Exit(2)
+	}
+	if transcriber == nil {
+		if settings.ASR.Provider == provider.ProviderNone {
+			log.Info("transcriber", "provider", provider.ProviderNone)
+		} else {
+			log.Warn("no ASR key: voice input will be unavailable")
+		}
+	} else {
+		cfg.ASR = transcriber
+		log.Info("transcriber", "provider", settings.ASR.Provider, "endpoint", settings.ASR.BaseURL, "model", settings.ASR.Model)
+	}
+
+	var tg *telegram.Client
+	if settings.Telegram.Token != "" {
+		tg = telegram.NewClient(settings.Telegram.Token)
+		cfg.BotUsername = func(ctx context.Context) (string, error) {
+			if name, _ := db.Meta(ctx, "telegram.bot"); name != "" {
+				return name, nil
+			}
+			user, err := tg.GetMe(ctx)
+			if err != nil {
+				return "", err
+			}
+			if user.Username != "" {
+				_ = db.SetMeta(ctx, "telegram.bot", user.Username)
+			}
+			return user.Username, nil
+		}
+		log.Info("telegram", "mode", "long-poll")
+	} else {
+		log.Info("telegram", "enabled", false)
+	}
+
+	handler := server.New(cfg)
+	// The scheduler runs even without a bot: a repeating reminder still moves
+	// forward so devices pull the next time. The send is skipped when nobody
+	// is linked or no token is configured.
+	sched := &remind.Scheduler{
+		Store: db,
+		Now:   time.Now,
+		Every: 15 * time.Second,
+		Log:   log,
+	}
+	if tg != nil {
+		sched.Send = tg
 	}
 
 	srv := &http.Server{
-		Addr:              *addr,
-		Handler:           server.New(cfg),
+		Addr:              settings.Listen,
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
 		WriteTimeout:      120 * time.Second,
@@ -128,8 +179,26 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	go sched.Run(ctx)
+	if tg != nil {
+		bot := &telegram.Bot{
+			API:   tg,
+			Store: db,
+			Intake: &intake.Service{
+				Store:         db,
+				AI:            cfg.AI,
+				ASR:           cfg.ASR,
+				MaxAnalyze:    settings.AIPerDay,
+				MaxTranscribe: settings.ASRPerDay,
+			},
+			PollTimeout: settings.Telegram.PollTimeout,
+			Log:         log,
+		}
+		go bot.Run(ctx)
+	}
+
 	go func() {
-		log.Info("listening", "addr", *addr, "db", *dbPath)
+		log.Info("listening", "addr", settings.Listen, "db", settings.DB)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("serve", "err", err)
 			stop()
@@ -143,35 +212,4 @@ func main() {
 	if err := srv.Shutdown(shutdown); err != nil {
 		log.Error("shutdown", "err", err)
 	}
-}
-
-func env(name, fallback string) string {
-	if v, ok := os.LookupEnv(name); ok && strings.TrimSpace(v) != "" {
-		return v
-	}
-	return fallback
-}
-
-func envBool(name string, fallback bool) bool {
-	v, ok := os.LookupEnv(name)
-	if !ok {
-		return fallback
-	}
-	b, err := strconv.ParseBool(strings.TrimSpace(v))
-	if err != nil {
-		return fallback
-	}
-	return b
-}
-
-func envInt(name string, fallback int) int {
-	v, ok := os.LookupEnv(name)
-	if !ok {
-		return fallback
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(v))
-	if err != nil {
-		return fallback
-	}
-	return n
 }
