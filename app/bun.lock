@@ -5,6 +5,7 @@
     "": {
       "name": "togo",
       "dependencies": {
+        "@material/material-color-utilities": "^0.4.0",
         "mygo-runtime": "^0.11.1",
       },
       "devDependencies": {
@@ -26,6 +27,8 @@
     "@egoist/mygo-cli-win32-arm64": ["@egoist/mygo-cli-win32-arm64@0.11.1", "", { "os": "win32", "cpu": "arm64" }, "sha512-f/s/DTsZa3cqNnvBWMkMwTyPZe6pUcR96BklCCrT3BG/gbKiKUWLVrvMY7ENtejy+BWhhkdkduuwA8+qWfU/QA=="],
 
     "@egoist/mygo-cli-win32-x64": ["@egoist/mygo-cli-win32-x64@0.11.1", "", { "os": "win32", "cpu": "x64" }, "sha512-CHad2QJfhaTpZn7k6GKm2QARpFhNnUO8PcsKYcQ0zGjO5gZQ+okLYBGXEaqQ68kHEo/HHIuJsabb/Y+jS92x0w=="],
+
+    "@material/material-color-utilities": ["@material/material-color-utilities@0.4.0", "", {}, "sha512-dlq6VExJReb8dhjj3a/yTigr3ncNwoFmL5Iy2ENtbDX03EmNeOEdZ+vsaGrj7RTuO+mB7L58II4LCsl4NpM8uw=="],
 
     "@oxc-project/types": ["@oxc-project/types@0.160.0", "", {}, "sha512-gw4k9syEmnckbOgw2A2FU1TBDdX9hfwV9jEn/uio65pguPzwWiXQS3OIJDMEhv9m06tj9XiEe6RoD0YA+LgreA=="],
 

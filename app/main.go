@@ -80,14 +80,17 @@ func main() {
 // openWindow shows the app's window.
 func openWindow() *mygo.Window {
 	return mygo.NewWindow(mygo.WindowOptions{
-		Title:           "ToGo",
-		Width:           980,
-		Height:          720,
-		MinWidth:        560,
-		MinHeight:       420,
+		Title:  "ToGo",
+		Width:  980,
+		Height: 720,
+		// 560×420 wrapped the old title bar and was restored on the next
+		// launch. The page is one row at 480; 560 is enough for the list
+		// and a dialog whose actions stay on screen.
+		MinWidth:        480,
+		MinHeight:       560,
 		TitleBarStyle:   mygo.TitleBarHidden,
-		TitleBarHeight:  52,                             // the page's top bar
-		BackgroundColor: "light-dark(#f6f7f9, #101114)", // the page's --bg
+		TitleBarHeight:  64,
+		BackgroundColor: "light-dark(#f6faf7, #0a0f0e)", // the page's surface
 		StateKey:        "main",                         // remembers size and place
 		URL:             "/",
 	})
@@ -111,10 +114,6 @@ func appMenu(store *Store) *mygo.Menu {
 		}},
 		{Role: mygo.RoleEditMenu},
 		{Label: "视图", Submenu: []*mygo.MenuItem{
-			{Label: "清单", Accelerator: "CmdOrCtrl+1", Click: func(*mygo.MenuItem, *mygo.Window) { ShowView.Broadcast("list") }},
-			{Label: "看板", Accelerator: "CmdOrCtrl+2", Click: func(*mygo.MenuItem, *mygo.Window) { ShowView.Broadcast("board") }},
-			{Label: "记忆", Accelerator: "CmdOrCtrl+3", Click: func(*mygo.MenuItem, *mygo.Window) { ShowView.Broadcast("memory") }},
-			mygo.Separator(),
 			{Role: mygo.RoleToggleDevTools},
 		}},
 		{Role: mygo.RoleWindowMenu},
