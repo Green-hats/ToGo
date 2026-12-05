@@ -132,6 +132,16 @@ export function duePreview(dateText: string, timeText: string): string {
   }
 }
 
+export function remindPreview(dateText: string, timeText: string): string {
+  if (dateText.trim() === "" && timeText.trim() === "") return "没有提醒";
+  try {
+    const iso = dueFromFields(dateText, timeText);
+    return iso ? "提醒 " + formatDueLabel(iso) : "没有提醒";
+  } catch {
+    return "日期写成 2026-12-06，时间写成 15:00。";
+  }
+}
+
 function rawMessage(cause: unknown): string {
   if (isCallError(cause)) return cause.message;
   if (cause instanceof Error) return cause.message;

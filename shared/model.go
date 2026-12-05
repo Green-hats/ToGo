@@ -115,9 +115,14 @@ func validPriority(p Priority) bool {
 // JSON names everywhere, and the TypeScript client shows the same names, so a
 // task that crosses the wire once is the same task on every side.
 //
-// Sync semantics: UpdatedAt is the version of the task. An edit sets UpdatedAt
-// to the edited time, and the newest edit wins; DeletedAt marks a tombstone,
-// which stays in the log so that every device learns of the deletion.
+// Sync semantics: Rev is the version of the task, assigned by the server and
+// increasing by one on every accepted write. A push names the BaseRev it
+// edited and the Fields it changed. The server fast-forwards a write whose
+// base is current, merges a stale write field by field, and refuses a stale
+// whole-row replace. UpdatedAt is when the server stored the write; a
+// client's clock is not a version. DeletedAt marks a tombstone, which stays
+// in the log so that every device learns of the deletion and a stale push
+// cannot bring the row back.
 type Task struct {
 	// ID is the task's identifier. The client generates it when it creates the
 	// task, so that a task made offline keeps one identifier everywhere and a
@@ -133,8 +138,12 @@ type Task struct {
 	Priority Priority `json:"priority"`
 	// DueAt is when the task is due, or the zero time. RFC 3339 on the wire.
 	DueAt time.Time `json:"dueAt,omitzero"`
-	// RemindAt is when to nudge the user, or the zero time.
+	// RemindAt is when to nudge the user, or the zero time. It is UTC; a
+	// repeating reminder steps it forward in the user's time zone.
 	RemindAt time.Time `json:"remindAt,omitzero"`
+	// RemindRepeat is how a reminder recurs after it fires: "" once, "daily"
+	// or "weekly". The clock time stays the wall time of RemindAt.
+	RemindRepeat string `json:"remindRepeat,omitempty"`
 	// Tags are the task's labels, kept sorted and deduplicated.
 	Tags []string `json:"tags,omitempty"`
 	// List groups tasks, such as a project or a context ("工作", "家里"). The
@@ -150,6 +159,17 @@ type Task struct {
 	// DeletedAt marks a task the user deleted. A deleted task is a tombstone:
 	// it stays in the data set so that the deletion travels to every device.
 	DeletedAt time.Time `json:"deletedAt,omitzero"`
+	// Rev is the server-assigned revision. Zero means a server has not
+	// accepted the row yet. Clients do not choose it.
+	Rev int64 `json:"rev,omitempty"`
+	// BaseRev is the revision this edit was made against. It is set on a
+	// push and ignored everywhere else. Zero with an empty Fields list is a
+	// create.
+	BaseRev int64 `json:"baseRev,omitempty"`
+	// Fields names what changed since BaseRev. Empty on a push means the
+	// whole row, which the server accepts only when BaseRev is current (or
+	// the row is new).
+	Fields []string `json:"fields,omitempty"`
 }
 
 // Deleted reports whether the task is a tombstone.
@@ -170,6 +190,7 @@ func (t *Task) Normalize() {
 	}
 	t.Tags = NormalizeTags(t.Tags)
 	t.List = trimSpace(t.List)
+	t.RemindRepeat = NormalizeRepeat(t.RemindRepeat)
 	if t.Source == "" {
 		t.Source = SourceManual
 	}
@@ -177,9 +198,10 @@ func (t *Task) Normalize() {
 
 // Sources a task records where it came from.
 const (
-	SourceManual = "manual"
-	SourceAI     = "ai"
-	SourceVoice  = "voice"
+	SourceManual   = "manual"
+	SourceAI       = "ai"
+	SourceVoice    = "voice"
+	SourceTelegram = "telegram"
 )
 
 // Memory is one thing the assistant remembers about the user: a preference, a
@@ -205,6 +227,10 @@ type Memory struct {
 	// DeletedAt marks a memory the user forgot. Tombstones stay so that the
 	// deletion travels.
 	DeletedAt time.Time `json:"deletedAt,omitzero"`
+	// Rev, BaseRev and Fields are the memory's sync version, as on a task.
+	Rev     int64    `json:"rev,omitempty"`
+	BaseRev int64    `json:"baseRev,omitempty"`
+	Fields  []string `json:"fields,omitempty"`
 }
 
 // Deleted reports whether the memory is a tombstone.
@@ -271,6 +297,9 @@ type Draft struct {
 	DueAt time.Time `json:"dueAt,omitzero"`
 	// RemindAt is when to remind the user, if the user said so.
 	RemindAt time.Time `json:"remindAt,omitzero"`
+	// RemindRepeat is "", "daily" or "weekly", when the user asked for a
+	// repeating reminder.
+	RemindRepeat string `json:"remindRepeat,omitempty"`
 	// Tags are labels the user's words suggest.
 	Tags []string `json:"tags,omitempty"`
 	// List is the group the task belongs to.
@@ -296,6 +325,7 @@ func (d *Draft) Normalize() {
 		d.Priority = PriorityNone
 	}
 	d.Tags = NormalizeTags(d.Tags)
+	d.RemindRepeat = NormalizeRepeat(d.RemindRepeat)
 	if d.Confidence < 0 {
 		d.Confidence = 0
 	}
@@ -360,42 +390,61 @@ type PushRequest struct {
 	Memories []Memory `json:"memories,omitempty"`
 }
 
-// PushResult reports what the cloud kept and what it refused, because a newer
-// version of the same row arrived first.
-type PushResult struct {
-	// ServerTime is the cloud's clock at the moment of the push, which the
-	// client stores as its sync cursor.
-	ServerTime time.Time `json:"serverTime"`
-	// TasksApplied and MemoriesApplied count the rows the cloud stored.
-	TasksApplied    int `json:"tasksApplied"`
-	MemoriesApplied int `json:"memoriesApplied"`
-	// TasksRejected and MemoriesRejected list the rows the cloud already had a
-	// newer version of; the next pull brings the winning version back.
-	TasksRejected    []string `json:"tasksRejected,omitempty"`
-	MemoriesRejected []string `json:"memoriesRejected,omitempty"`
+// RowResult is one row after a push: stored, merged into a newer row, or
+// refused. Task or Memory is the server's row, so the client can adopt it
+// without waiting for the next pull.
+type RowResult struct {
+	ID      string  `json:"id"`
+	Rev     int64   `json:"rev"`
+	Applied bool    `json:"applied"`
+	Merged  bool    `json:"merged,omitempty"`
+	Task    *Task   `json:"task,omitempty"`
+	Memory  *Memory `json:"memory,omitempty"`
 }
 
-// PullQuery asks for everything that changed after a cursor.
+// PushResult reports what the cloud kept and what it refused.
+type PushResult struct {
+	// ServerTime is the cloud's clock at the moment of the push. It is not
+	// the sync cursor; Cursor on the next pull is.
+	ServerTime time.Time `json:"serverTime"`
+	// TasksApplied and MemoriesApplied count the rows the cloud stored,
+	// including ones it merged.
+	TasksApplied    int `json:"tasksApplied"`
+	MemoriesApplied int `json:"memoriesApplied"`
+	// TasksRejected and MemoriesRejected list rows whose base revision was
+	// stale and whose fields could not be merged. The matching RowResult
+	// carries the server's row.
+	TasksRejected    []string `json:"tasksRejected,omitempty"`
+	MemoriesRejected []string `json:"memoriesRejected,omitempty"`
+	// TaskResults and MemoryResults are one entry per row the client sent.
+	TaskResults   []RowResult `json:"taskResults,omitempty"`
+	MemoryResults []RowResult `json:"memoryResults,omitempty"`
+}
+
+// PullQuery asks for everything with a revision above the cursor.
 //
-// The cursor is a ServerTime from an earlier push or pull; an empty cursor
-// pulls everything. A change whose time equals the cursor comes again, which
-// costs a duplicate but never loses an edit when a clock ties.
+// SinceRev is the revision returned by the previous pull. Zero pulls
+// everything. A row is included only when its revision is greater, so a row
+// is never skipped and is not returned twice.
 type PullQuery struct {
-	Since string `json:"since,omitempty"`
-	// Limit caps each collection; zero means the server's default.
+	SinceRev int64 `json:"sinceRev,omitempty"`
+	// Limit caps the combined page; zero means the server's default.
 	Limit int `json:"limit,omitempty"`
 }
 
 // Snapshot is what a pull returns.
 type Snapshot struct {
-	// ServerTime is the cloud's clock, to store as the next cursor.
+	// ServerTime is the cloud's clock, for display. The cursor is Cursor.
 	ServerTime time.Time `json:"serverTime"`
-	// Tasks and Memories are the rows that changed after the cursor, tombstones
-	// included.
+	// Cursor is the highest revision included in this page, or the request's
+	// cursor when the page is empty. The next pull passes it as SinceRev.
+	Cursor int64 `json:"cursor"`
+	// Tasks and Memories are the rows newer than the request cursor,
+	// tombstones included, together ordered by revision.
 	Tasks    []Task   `json:"tasks"`
 	Memories []Memory `json:"memories"`
-	// MoreTasks and MoreMemories say that more rows wait, and a pull from
-	// ServerTime after storing these brings them.
+	// MoreTasks and MoreMemories say that more rows wait. Either one means
+	// the client should pull again from Cursor.
 	MoreTasks    bool `json:"moreTasks,omitempty"`
 	MoreMemories bool `json:"moreMemories,omitempty"`
 }
@@ -454,6 +503,26 @@ type Transcript struct {
 	DurationMs int `json:"durationMs,omitempty"`
 	// Service names the recognizer that answered.
 	Service string `json:"service,omitempty"`
+}
+
+// TelegramStatus is the link between an account and a Telegram chat.
+//
+// A connect call fills Code and URL. The URL is a one-time deep link
+// (https://t.me/<bot>?start=<code>). A later read reports Linked once the
+// bot has seen that /start.
+type TelegramStatus struct {
+	// Linked says a chat is bound to the account.
+	Linked bool `json:"linked"`
+	// Bot is the bot's username, without "@".
+	Bot string `json:"bot,omitempty"`
+	// URL is the deep link the user opens to finish connecting.
+	URL string `json:"url,omitempty"`
+	// Code is the one-time start payload. It is also embedded in URL.
+	Code string `json:"code,omitempty"`
+	// ExpiresAt is when an unused code stops working.
+	ExpiresAt time.Time `json:"expiresAt,omitzero"`
+	// Chat is the linked Telegram username, when the user has one.
+	Chat string `json:"chat,omitempty"`
 }
 
 // Health is the cloud's answer to a health check.

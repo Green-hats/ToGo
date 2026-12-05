@@ -31,6 +31,17 @@ type SyncStatus struct {
 // SyncState carries the engine's state to the page.
 var SyncState = mygo.NewEvent[SyncStatus]("sync-state")
 
+// ReminderNotice is a reminder the page shows when the system notification
+// API is not available. The Go side emits it once per occurrence.
+type ReminderNotice struct {
+	Title  string `json:"title"`
+	Body   string `json:"body"`
+	TaskID string `json:"taskId"`
+}
+
+// ReminderDue is the web-notification fallback for a due reminder.
+var ReminderDue = mygo.NewEvent[ReminderNotice]("reminder-due")
+
 // TranscriptResult is what speech recognition produced.
 type TranscriptResult struct {
 	// Text is what was said.
@@ -174,6 +185,30 @@ func (c *Cloud) Sync(ctx context.Context) (AuthState, error) {
 		return state, err
 	}
 	return state, nil
+}
+
+// TelegramConnect asks the cloud for a one-time Telegram deep link.
+func (c *Cloud) TelegramConnect(ctx context.Context) (shared.TelegramStatus, error) {
+	if !c.store.SignedIn() {
+		return shared.TelegramStatus{}, errors.New("先登录才能连接 Telegram")
+	}
+	return c.store.eng.Client.TelegramConnect(ctx)
+}
+
+// TelegramStatus reports whether the account is linked to a chat.
+func (c *Cloud) TelegramStatus(ctx context.Context) (shared.TelegramStatus, error) {
+	if !c.store.SignedIn() {
+		return shared.TelegramStatus{}, nil
+	}
+	return c.store.eng.Client.TelegramStatus(ctx)
+}
+
+// TelegramDisconnect forgets the linked chat.
+func (c *Cloud) TelegramDisconnect(ctx context.Context) error {
+	if !c.store.SignedIn() {
+		return errors.New("还没有登录")
+	}
+	return c.store.eng.Client.TelegramDisconnect(ctx)
 }
 
 // TestServer asks a cloud whether it is up and what it can do, without saving

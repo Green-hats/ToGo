@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	stdmutex "sync"
 	"time"
 
@@ -98,79 +99,154 @@ func watchNetwork(store *Store) {
 	lanState.mu.Unlock()
 }
 
-// installReminders shows a system notification when a task comes due.
+// installReminders shows a notification when a reminder comes due.
 //
 // The check runs every 30 seconds rather than scheduling a timer per task,
 // which keeps it correct when the list changes under it: a task moved, deleted
-// or completed stops reminding without anything to cancel.
+// or completed stops reminding without anything to cancel. Each occurrence is
+// recorded in the local database, so a restart does not show it again.
+//
+// MyGo's notification API is used when the platform has one. Otherwise the
+// page shows a Web Notification from the same event, still driven by the
+// local database, so it works offline. Telegram is a separate channel and
+// is not suppressed: each one fires once.
 func installReminders(store *Store, window *mygo.Window) {
-	if !mygo.NotificationsSupported() {
-		slog.Info("notifications are not available here: reminders stay in the app")
-		return
+	native := mygo.NotificationsSupported()
+	if !native {
+		slog.Info("system notifications are not available: the page will show them")
 	}
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
-		// notified remembers the version of a task that was announced, so
-		// that an edit reminds again but a steady task does not.
-		notified := map[string]time.Time{}
 		for range ticker.C {
-			tasks, err := store.db.Tasks(mustContext())
-			if err != nil {
-				continue
-			}
-			now := time.Now()
-			for _, task := range tasks {
-				if task.Done() || task.Deleted() {
-					continue
-				}
-				at := task.RemindAt
-				if at.IsZero() {
-					at = task.DueAt
-				}
-				if at.IsZero() || at.After(now) {
-					continue
-				}
-				// A notification is worth showing for a while after the time
-				// passed, and only once per version.
-				if now.Sub(at) > 6*time.Hour {
-					continue
-				}
-				if seen, ok := notified[task.ID]; ok && seen.Equal(task.UpdatedAt) {
-					continue
-				}
-				notified[task.ID] = task.UpdatedAt
-				n := mygo.NewNotification(mygo.NotificationOptions{
-					ID:    "task:" + task.ID,
-					Title: task.Title,
-					Body:  reminderBody(task),
-				})
-				id := task.ID
-				n.OnClick(func() {
-					if window != nil {
-						window.Show()
-						window.Focus()
-					}
-					ShowView.Broadcast("list")
-					_ = id
-					n.Close()
-				})
-				if err := n.Show(); err != nil {
-					slog.Debug("notification", "err", err)
-					notified[task.ID] = time.Time{} // try again next tick
-				}
-			}
+			deliverReminders(store, window, native)
 		}
 	}()
 }
 
+// reminderLead is how long before a due time to nudge when the task has no
+// reminder of its own. The setting is minutes; a negative value is ignored.
+func reminderLead(store *Store) time.Duration {
+	minutes := store.GetSettings().ReminderMinutes
+	if minutes <= 0 {
+		return 0
+	}
+	return time.Duration(minutes) * time.Minute
+}
+
+func deliverReminders(store *Store, window *mygo.Window, native bool) {
+	ctx := mustContext()
+	tasks, err := store.db.Tasks(ctx)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	lead := reminderLead(store)
+	for _, task := range tasks {
+		at, ok := reminderInstant(task, lead)
+		if !ok || at.After(now) || now.Sub(at) > 6*time.Hour {
+			continue
+		}
+		occ := at.UTC().UnixMilli()
+		seen, err := store.db.ReminderSeen(ctx, task.ID, occ)
+		if err != nil || seen {
+			continue
+		}
+		notice := ReminderNotice{Title: task.Title, Body: reminderBody(task), TaskID: task.ID}
+		if native {
+			if err := showNativeReminder(window, notice); err != nil {
+				slog.Debug("notification", "err", err)
+				continue
+			}
+		} else {
+			ReminderDue.Broadcast(notice)
+		}
+		if err := store.db.MarkReminderSeen(ctx, task.ID, occ); err != nil {
+			continue
+		}
+		// A signed-in device leaves the next occurrence to the server, so the
+		// two sides do not both move the same reminder. Offline, this device
+		// is the only clock.
+		if task.RemindRepeat != "" && !task.RemindAt.IsZero() && !store.SignedIn() {
+			advanceLocalReminder(store, task, now)
+		}
+	}
+}
+
+func showNativeReminder(window *mygo.Window, notice ReminderNotice) error {
+	n := mygo.NewNotification(mygo.NotificationOptions{
+		ID:    "task:" + notice.TaskID,
+		Title: notice.Title,
+		Body:  notice.Body,
+	})
+	n.OnClick(func() {
+		if window != nil {
+			window.Show()
+			window.Focus()
+		}
+		ShowView.Broadcast("list")
+		n.Close()
+	})
+	return n.Show()
+}
+
+func advanceLocalReminder(store *Store, task shared.Task, now time.Time) {
+	loc := time.Local
+	if tz := store.GetSettings().TimeZone; tz != "" {
+		if loaded, err := time.LoadLocation(tz); err == nil {
+			loc = loaded
+		}
+	}
+	next, ok := shared.NextReminder(task.RemindAt, task.RemindRepeat, loc, now)
+	if !ok {
+		return
+	}
+	ctx := mustContext()
+	current, err := store.db.Task(ctx, task.ID)
+	if err != nil || current.Deleted() || current.Done() {
+		return
+	}
+	// A newer edit of the reminder wins over this automatic step.
+	if !current.RemindAt.Equal(task.RemindAt) {
+		return
+	}
+	current.RemindAt = next
+	stamp := now.UTC()
+	if !stamp.After(current.UpdatedAt) {
+		stamp = current.UpdatedAt.Add(time.Millisecond)
+	}
+	current.UpdatedAt = stamp
+	_ = store.db.PutTask(ctx, current)
+}
+
+// reminderInstant is when a task should nudge. An explicit reminder wins.
+// Otherwise a due time is used, pulled forward by lead.
+func reminderInstant(task shared.Task, lead time.Duration) (time.Time, bool) {
+	if task.Done() || task.Deleted() {
+		return time.Time{}, false
+	}
+	if !task.RemindAt.IsZero() {
+		return task.RemindAt, true
+	}
+	if task.DueAt.IsZero() {
+		return time.Time{}, false
+	}
+	return task.DueAt.Add(-lead), true
+}
+
 // reminderBody is what a reminder says under the task's title.
 func reminderBody(task shared.Task) string {
-	if task.Notes != "" {
-		return task.Notes
-	}
+	var b strings.Builder
+	b.WriteString("该去做了")
 	if !task.DueAt.IsZero() {
-		return "到时间了 · " + task.DueAt.Format("15:04")
+		b.WriteString(" · 截止 ")
+		b.WriteString(task.DueAt.In(time.Local).Format("1月2日 15:04"))
 	}
-	return "到时间了"
+	switch task.RemindRepeat {
+	case shared.RepeatDaily:
+		b.WriteString(" · 每天")
+	case shared.RepeatWeekly:
+		b.WriteString(" · 每周")
+	}
+	return b.String()
 }

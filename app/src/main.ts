@@ -13,7 +13,9 @@ import {
   duePreview,
   escapeHTML,
   fieldsFromDue,
+  formatDueLabel,
   humanize,
+  remindPreview,
   voiceAriaShortcut,
   voiceShortcut,
 } from "./text";
@@ -26,6 +28,7 @@ import {
   type AuthState,
   type Draft,
   type MemoryCandidate,
+  type TelegramStatus,
   type Settings,
   type TaskInput,
   type TaskView,
@@ -73,6 +76,9 @@ interface DraftCard {
   notes: HTMLTextAreaElement;
   date: HTMLInputElement;
   time: HTMLInputElement;
+  remindDate: HTMLInputElement;
+  remindTime: HTMLInputElement;
+  repeat: HTMLSelectElement;
   priority: HTMLSelectElement;
   list: HTMLInputElement;
   tags: HTMLInputElement;
@@ -256,6 +262,10 @@ function taskHTML(task: TaskView): string {
   }
   if (task.list) badges.push(`<span class="badge">${escapeHTML(task.list)}</span>`);
   for (const tag of task.tags ?? []) badges.push(`<span class="badge">#${escapeHTML(tag)}</span>`);
+  if (task.remindAt) {
+    const repeat = task.remindRepeat === "daily" ? "每天 " : task.remindRepeat === "weekly" ? "每周 " : "";
+    badges.push(`<span class="badge">提醒 ${repeat}${escapeHTML(formatDueLabel(task.remindAt))}</span>`);
+  }
 
   return `
     <article class="task" role="listitem" data-id="${escapeHTML(task.id)}" data-done="${done}">
@@ -339,13 +349,22 @@ async function refreshTasks(initial = false) {
   renderTasks();
 }
 
+const toggling = new Set<string>();
+
 async function toggleTask(id: string) {
+  // One gesture used to run both the click handler and the change event, and
+  // the second call flipped the task back. Ignore a repeat until this one
+  // finishes, and let the list re-render from the stored status.
+  if (toggling.has(id)) return;
+  toggling.add(id);
   try {
     await Store.toggle(id);
     await refreshTasks();
   } catch (err) {
     snackbar(humanize(err));
     console.error(err);
+  } finally {
+    toggling.delete(id);
   }
 }
 
@@ -373,6 +392,9 @@ function updateEditPreview() {
   const date = ($("#edit-date") as HTMLInputElement).value;
   const time = ($("#edit-time") as HTMLInputElement).value;
   $("#edit-preview").textContent = duePreview(date, time);
+  const remindDate = ($("#edit-remind-date") as HTMLInputElement).value;
+  const remindTime = ($("#edit-remind-time") as HTMLInputElement).value;
+  $("#edit-remind-preview").textContent = remindPreview(remindDate, remindTime);
 }
 
 function openEdit(id: string) {
@@ -384,6 +406,10 @@ function openEdit(id: string) {
   const due = fieldsFromDue(task.dueAt);
   ($("#edit-date") as HTMLInputElement).value = due.date;
   ($("#edit-time") as HTMLInputElement).value = due.time;
+  const remind = fieldsFromDue(task.remindAt);
+  ($("#edit-remind-date") as HTMLInputElement).value = remind.date;
+  ($("#edit-remind-time") as HTMLInputElement).value = remind.time;
+  ($("#edit-repeat") as HTMLSelectElement).value = task.remindRepeat ?? "";
   ($("#edit-priority") as HTMLSelectElement).value = String(task.priority ?? 0);
   ($("#edit-list") as HTMLInputElement).value = task.list ?? "";
   ($("#edit-tags") as HTMLInputElement).value = (task.tags ?? []).join(", ");
@@ -404,8 +430,10 @@ async function saveEdit() {
     return;
   }
   let dueAt = "";
+  let remindAt = "";
   try {
     dueAt = dueFromFields(($("#edit-date") as HTMLInputElement).value, ($("#edit-time") as HTMLInputElement).value) ?? "";
+    remindAt = dueFromFields(($("#edit-remind-date") as HTMLInputElement).value, ($("#edit-remind-time") as HTMLInputElement).value) ?? "";
   } catch (err) {
     snackbar(humanize(err));
     return;
@@ -416,6 +444,8 @@ async function saveEdit() {
     notes: ($("#edit-notes") as HTMLTextAreaElement).value.trim(),
     priority: Number(($("#edit-priority") as HTMLSelectElement).value),
     dueAt,
+    remindAt,
+    remindRepeat: ($("#edit-repeat") as HTMLSelectElement).value,
     list: ($("#edit-list") as HTMLInputElement).value.trim(),
     tags: splitTags(($("#edit-tags") as HTMLInputElement).value),
   };
@@ -469,6 +499,7 @@ function renderDrafts(reply: string) {
   const items = $("#draft-items");
   draftCards = draftCards.map((card) => {
     const due = fieldsFromDue(card.draft.dueAt);
+    const remind = fieldsFromDue(card.draft.remindAt);
     const article = document.createElement("article");
     article.className = "draft";
     article.innerHTML = `
@@ -482,31 +513,53 @@ function renderDrafts(reply: string) {
         </label>
       </div>
       <div class="draft__row">
+        <label class="field"><span class="field__label">提醒日期</span><input class="remind-date" type="text" inputmode="numeric" placeholder="年-月-日" autocomplete="off" spellcheck="false" /></label>
+        <label class="field"><span class="field__label">提醒时间</span><input class="remind-time" type="text" inputmode="numeric" placeholder="时:分" maxlength="5" autocomplete="off" spellcheck="false" /></label>
+        <label class="field"><span class="field__label">重复</span>
+          <select class="repeat">
+            <option value="">不重复</option>
+            <option value="daily">每天</option>
+            <option value="weekly">每周</option>
+          </select>
+        </label>
+      </div>
+      <div class="draft__row">
         <label class="field"><span class="field__label">清单</span><input class="list" type="text" autocomplete="off" /></label>
         <label class="field"><span class="field__label">标签</span><input class="tags" type="text" autocomplete="off" /></label>
       </div>
-      <p class="due-preview"></p>`;
+      <p class="due-preview"></p>
+      <p class="due-preview remind-preview"></p>`;
     items.append(article);
     const title = article.querySelector<HTMLTextAreaElement>("textarea.title")!;
     const notes = article.querySelector<HTMLTextAreaElement>("textarea.notes")!;
     const date = article.querySelector<HTMLInputElement>("input.due-date")!;
     const time = article.querySelector<HTMLInputElement>("input.due-time")!;
+    const remindDate = article.querySelector<HTMLInputElement>("input.remind-date")!;
+    const remindTime = article.querySelector<HTMLInputElement>("input.remind-time")!;
+    const repeat = article.querySelector<HTMLSelectElement>("select.repeat")!;
     const priority = article.querySelector<HTMLSelectElement>("select.priority")!;
     const list = article.querySelector<HTMLInputElement>("input.list")!;
     const tags = article.querySelector<HTMLInputElement>("input.tags")!;
     const preview = article.querySelector("p")!;
+    const remindLine = article.querySelector<HTMLElement>(".remind-preview")!;
     title.value = card.draft.title;
     notes.value = card.draft.notes ?? "";
     date.value = due.date;
     time.value = due.time;
+    remindDate.value = remind.date;
+    remindTime.value = remind.time;
+    repeat.value = card.draft.remindRepeat ?? "";
     priority.value = String(card.draft.priority ?? 0);
     list.value = card.draft.list ?? "";
     tags.value = (card.draft.tags ?? []).join(", ");
     const paint = () => {
       preview.textContent = duePreview(date.value, time.value);
+      remindLine.textContent = remindPreview(remindDate.value, remindTime.value);
     };
     date.addEventListener("input", paint);
     time.addEventListener("input", paint);
+    remindDate.addEventListener("input", paint);
+    remindTime.addEventListener("input", paint);
     paint();
     const grow = () => {
       title.style.height = "auto";
@@ -514,7 +567,7 @@ function renderDrafts(reply: string) {
     };
     title.addEventListener("input", grow);
     queueMicrotask(grow);
-    return { draft: card.draft, title, notes, date, time, priority, list, tags };
+    return { draft: card.draft, title, notes, date, time, remindDate, remindTime, repeat, priority, list, tags };
   });
 }
 
@@ -544,8 +597,10 @@ async function acceptDrafts() {
     const title = card.title.value.trim();
     if (title === "") continue;
     let dueAt: string | undefined;
+    let remindAt: string | undefined;
     try {
       dueAt = dueFromFields(card.date.value, card.time.value);
+      remindAt = dueFromFields(card.remindDate.value, card.remindTime.value);
     } catch (err) {
       snackbar(humanize(err));
       return;
@@ -556,6 +611,8 @@ async function acceptDrafts() {
       notes: card.notes.value.trim(),
       priority: Number(card.priority.value),
       dueAt,
+      remindAt,
+      remindRepeat: card.repeat.value || undefined,
       list: card.list.value.trim(),
       tags: splitTags(card.tags.value),
     });
@@ -727,14 +784,16 @@ function wire() {
     if (target.id === "draft-discard") clearDrafts();
   });
 
-  $("#list").addEventListener("change", (event) => {
-    const target = event.target as HTMLElement;
-    if (!target.classList.contains("task__check")) return;
-    const id = target.closest<HTMLElement>(".task")?.dataset.id;
-    if (id) void toggleTask(id);
-  });
   $("#list").addEventListener("click", (event) => {
     const target = event.target as HTMLElement;
+    if (target.classList.contains("task__check")) {
+      // preventDefault keeps the checkbox from flipping itself, which would
+      // also fire change. The stored status is the only thing that toggles.
+      event.preventDefault();
+      const id = target.closest<HTMLElement>(".task")?.dataset.id;
+      if (id) void toggleTask(id);
+      return;
+    }
     const action = target.closest<HTMLElement>("[data-action]")?.dataset.action;
     const id = target.closest<HTMLElement>(".task")?.dataset.id;
     if (!id || !action) return;
@@ -753,11 +812,16 @@ function wire() {
   $("#edit-close").addEventListener("click", () => closeEdit());
   $("#edit-date").addEventListener("input", updateEditPreview);
   $("#edit-time").addEventListener("input", updateEditPreview);
+  $("#edit-remind-date").addEventListener("input", updateEditPreview);
+  $("#edit-remind-time").addEventListener("input", updateEditPreview);
 
   $("#sync-button").addEventListener("click", () => void doSync());
   $("#account-button").addEventListener("click", () => {
-    setMenu(Boolean($("#account-menu").hidden));
+    const open = Boolean($("#account-menu").hidden);
+    setMenu(open);
+    if (open) void refreshTelegram();
   });
+  $("#telegram-connect").addEventListener("click", () => void connectTelegram());
   $("#logout").addEventListener("click", () => void logout());
   document.addEventListener("click", (event) => {
     if (!(event.target as HTMLElement).closest(".account")) setMenu(false);
@@ -802,6 +866,90 @@ function wire() {
   events.focusComposer.on(() => {
     if (document.body.dataset.screen === "home") ($("#composer-input") as HTMLInputElement).focus();
   });
+  events.reminderDue.on((notice) => {
+    const text = `${notice.title} ${notice.body}`.trim();
+    if (typeof Notification === "undefined") {
+      snackbar(text);
+      return;
+    }
+    const show = () => {
+      const n = new Notification(notice.title, { body: notice.body });
+      n.onclick = () => window.focus();
+    };
+    if (Notification.permission === "granted") {
+      show();
+      return;
+    }
+    if (Notification.permission !== "denied") {
+      void Notification.requestPermission().then((permission) => {
+        if (permission === "granted") show();
+        else snackbar(text);
+      });
+      return;
+    }
+    snackbar(text);
+  });
+}
+
+let telegramPoll = 0;
+
+function renderTelegram(status: TelegramStatus) {
+  const button = $("#telegram-connect");
+  const label = $("#telegram-status");
+  if (status.linked) {
+    button.textContent = "断开 Telegram";
+    label.textContent = status.chat ? `已连接 @${status.chat}` : "已连接";
+    return;
+  }
+  button.textContent = "连接 Telegram";
+  label.textContent = status.url ? "打开 Telegram 点开始" : "";
+}
+
+async function refreshTelegram() {
+  if (!state.auth.signedIn) return;
+  try {
+    renderTelegram(await Cloud.telegramStatus());
+  } catch {
+    // The row stays usable; the next open tries again.
+  }
+}
+
+async function connectTelegram() {
+  if (!state.auth.signedIn) {
+    snackbar("先登录才能连接 Telegram");
+    return;
+  }
+  try {
+    if ($("#telegram-connect").textContent === "断开 Telegram") {
+      await Cloud.telegramDisconnect();
+      window.clearInterval(telegramPoll);
+      renderTelegram({ linked: false });
+      snackbar("已断开 Telegram");
+      return;
+    }
+    const status = await Cloud.telegramConnect();
+    renderTelegram(status);
+    if (status.url) {
+      window.open(status.url, "_blank");
+      snackbar("在 Telegram 里点开始");
+      window.clearInterval(telegramPoll);
+      telegramPoll = window.setInterval(() => {
+        void Cloud.telegramStatus()
+          .then((next) => {
+            if (!next.linked) return;
+            window.clearInterval(telegramPoll);
+            renderTelegram(next);
+            snackbar("Telegram 已连接");
+          })
+          .catch(() => undefined);
+      }, 2000);
+      return;
+    }
+    snackbar(status.code ? `向机器人发送 /start ${status.code}` : "服务器还没有配置 Telegram");
+  } catch (err) {
+    snackbar(humanize(err));
+    console.error(err);
+  }
 }
 
 async function boot() {
@@ -810,6 +958,8 @@ async function boot() {
   wire();
   $("#composer-hint").textContent = composerHint();
   try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (tz) await Store.setTimeZone(tz);
     state.settings = await Store.getSettings();
   } catch (err) {
     console.warn("settings", err);

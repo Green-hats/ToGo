@@ -28,8 +28,11 @@ import (
 	"togo/parser"
 	"togo/server/internal/auth"
 	"togo/server/internal/config"
+	"togo/server/internal/intake"
 	"togo/server/internal/provider"
+	"togo/server/internal/remind"
 	"togo/server/internal/server"
+	"togo/server/internal/telegram"
 	"togo/server/store"
 )
 
@@ -93,6 +96,7 @@ func main() {
 		MaxAnalyzePerDay:    settings.AIPerDay,
 		MaxTranscribePerDay: settings.ASRPerDay,
 		Logger:              log,
+		TelegramToken:       settings.Telegram.Token,
 	}
 
 	analyzer, err := provider.NewAI(settings.AI)
@@ -128,9 +132,44 @@ func main() {
 		log.Info("transcriber", "provider", settings.ASR.Provider, "endpoint", settings.ASR.BaseURL, "model", settings.ASR.Model)
 	}
 
+	var tg *telegram.Client
+	if settings.Telegram.Token != "" {
+		tg = telegram.NewClient(settings.Telegram.Token)
+		cfg.BotUsername = func(ctx context.Context) (string, error) {
+			if name, _ := db.Meta(ctx, "telegram.bot"); name != "" {
+				return name, nil
+			}
+			user, err := tg.GetMe(ctx)
+			if err != nil {
+				return "", err
+			}
+			if user.Username != "" {
+				_ = db.SetMeta(ctx, "telegram.bot", user.Username)
+			}
+			return user.Username, nil
+		}
+		log.Info("telegram", "mode", "long-poll")
+	} else {
+		log.Info("telegram", "enabled", false)
+	}
+
+	handler := server.New(cfg)
+	// The scheduler runs even without a bot: a repeating reminder still moves
+	// forward so devices pull the next time. The send is skipped when nobody
+	// is linked or no token is configured.
+	sched := &remind.Scheduler{
+		Store: db,
+		Now:   time.Now,
+		Every: 15 * time.Second,
+		Log:   log,
+	}
+	if tg != nil {
+		sched.Send = tg
+	}
+
 	srv := &http.Server{
 		Addr:              settings.Listen,
-		Handler:           server.New(cfg),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
 		WriteTimeout:      120 * time.Second,
@@ -139,6 +178,24 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	go sched.Run(ctx)
+	if tg != nil {
+		bot := &telegram.Bot{
+			API:   tg,
+			Store: db,
+			Intake: &intake.Service{
+				Store:         db,
+				AI:            cfg.AI,
+				ASR:           cfg.ASR,
+				MaxAnalyze:    settings.AIPerDay,
+				MaxTranscribe: settings.ASRPerDay,
+			},
+			PollTimeout: settings.Telegram.PollTimeout,
+			Log:         log,
+		}
+		go bot.Run(ctx)
+	}
 
 	go func() {
 		log.Info("listening", "addr", settings.Listen, "db", settings.DB)

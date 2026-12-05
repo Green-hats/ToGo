@@ -69,6 +69,20 @@ func TestParseResultRejectsGarbage(t *testing.T) {
 	}
 }
 
+func TestParseResultStripsWeekdayFromTitle(t *testing.T) {
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	result, err := ParseResult(`{"drafts":[{"title":"下周五交周报","dueAt":"2026-12-11T15:59:00Z"}]}`, shared.AnalyzeRequest{Text: "下周五交周报", Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Drafts[0].Title != "交周报" {
+		t.Fatalf("title = %q", result.Drafts[0].Title)
+	}
+	if result.Drafts[0].DueAt.IsZero() {
+		t.Fatal("due was dropped")
+	}
+}
+
 func TestParseResultDropsAbsurdDates(t *testing.T) {
 	now := time.Now()
 	result, err := ParseResult(`{"drafts":[{"title":"老任务","dueAt":"1970-01-02T00:00:00Z"}]}`, shared.AnalyzeRequest{Text: "老任务", Now: now})
@@ -96,7 +110,7 @@ func TestSystemPromptCarriesContext(t *testing.T) {
 		Source: "voice",
 	}
 	prompt := SystemPrompt(req)
-	for _, want := range []string{"2026-03-04 17:30:00", "Asia/Shanghai", "任务默认上午十点提醒", "在杭州工作", "用户已有的清单：工作", "语音识别"} {
+	for _, want := range []string{"2026-03-04 17:30:00", "Asia/Shanghai", "任务默认上午十点提醒", "在杭州工作", "用户已有的清单：工作", "语音识别", "下周五", "交周报"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("prompt misses %q:\n%s", want, prompt)
 		}

@@ -51,6 +51,9 @@ type Settings struct {
 	ReminderMinutes int `json:"reminderMinutes"`
 	// Locale is the language the app speaks to the AI, such as "zh-Hans".
 	Locale string `json:"locale,omitempty"`
+	// TimeZone is the IANA zone the page reports, such as "Asia/Shanghai".
+	// Reminders are stored in UTC and stepped in this zone.
+	TimeZone string `json:"timeZone,omitempty"`
 }
 
 // defaultSettings is the app's behaviour before the user changes anything.
@@ -78,6 +81,7 @@ func newStore(path string) (*Store, error) {
 			BaseURL:   s.cfg.Server,
 			Token:     token,
 			UserAgent: "ToGo/" + mygo.App.Version(),
+			TZ:        s.cfg.TimeZone,
 		},
 		OnChange: func() { TasksChanged.Broadcast(mustCount(s.db)) },
 		OnState: func(state, message string) {
@@ -195,7 +199,41 @@ func (s *Store) SaveSettings(cfg Settings) (Settings, error) {
 	s.mu.Lock()
 	s.cfg = cfg
 	s.mu.Unlock()
+	if s.eng != nil && s.eng.Client != nil && cfg.TimeZone != "" {
+		s.eng.Client.SetTZ(cfg.TimeZone)
+	}
 	return cfg, nil
+}
+
+// SetTimeZone records the zone the page resolved, and sends it on the next
+// sync so the server steps repeating reminders in that zone.
+func (s *Store) SetTimeZone(tz string) error {
+	tz = strings.TrimSpace(tz)
+	if tz == "" {
+		return nil
+	}
+	if _, err := time.LoadLocation(tz); err != nil {
+		return nil
+	}
+	s.mu.Lock()
+	if s.cfg.TimeZone == tz {
+		s.mu.Unlock()
+		if s.eng != nil && s.eng.Client != nil {
+			s.eng.Client.SetTZ(tz)
+		}
+		return nil
+	}
+	s.cfg.TimeZone = tz
+	cfg := s.cfg
+	s.mu.Unlock()
+	if s.eng != nil && s.eng.Client != nil {
+		s.eng.Client.SetTZ(tz)
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	return s.db.Set(SettingsKey, string(raw))
 }
 
 // ---- Tasks ----
@@ -430,10 +468,14 @@ func (s *Store) Parse(ctx context.Context, text string) (shared.AnalyzeResult, e
 	if text == "" {
 		return shared.AnalyzeResult{}, errors.New("先写点什么，或者按麦克风说话")
 	}
+	tz := s.GetSettings().TimeZone
+	if tz == "" {
+		tz = localZone()
+	}
 	req := shared.AnalyzeRequest{
 		Text:   text,
 		Now:    time.Now(),
-		TZ:     localZone(),
+		TZ:     tz,
 		Locale: s.GetSettings().Locale,
 		Source: "text",
 	}
@@ -477,18 +519,19 @@ func (s *Store) CreateDrafts(ctx context.Context, drafts []shared.Draft, memorie
 			continue
 		}
 		task := shared.Task{
-			ID:        newID(),
-			Title:     draft.Title,
-			Notes:     draft.Notes,
-			Status:    draft.Status,
-			Priority:  draft.Priority,
-			DueAt:     draft.DueAt,
-			RemindAt:  draft.RemindAt,
-			Tags:      draft.Tags,
-			List:      draft.List,
-			Source:    draft.Source,
-			CreatedAt: now,
-			UpdatedAt: now,
+			ID:           newID(),
+			Title:        draft.Title,
+			Notes:        draft.Notes,
+			Status:       draft.Status,
+			Priority:     draft.Priority,
+			DueAt:        draft.DueAt,
+			RemindAt:     draft.RemindAt,
+			RemindRepeat: draft.RemindRepeat,
+			Tags:         draft.Tags,
+			List:         draft.List,
+			Source:       draft.Source,
+			CreatedAt:    now,
+			UpdatedAt:    now,
 		}
 		if task.List == "" {
 			task.List = s.GetSettings().DefaultList

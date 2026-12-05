@@ -96,16 +96,18 @@ func TestTaskUpsertKeepsNewest(t *testing.T) {
 		t.Fatalf("newer insert: %v %v", applied, err)
 	}
 
-	// An older edit, as a slow device would upload, loses.
+	// A server write replaces the row and moves the revision. The client's
+	// clock is not consulted; a stale client push is ApplyClientTask.
 	stale := older
 	stale.Title = "stale"
-	stale.UpdatedAt = base.Add(-time.Hour)
-	applied, err = s.UpsertTask(ctx, "u1", stale)
+	stale.BaseRev = 1
+	stale.Fields = []string{shared.FieldTitle}
+	stored, appliedClient, merged, err := s.ApplyClientTask(ctx, "u1", stale)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if applied {
-		t.Fatal("an older edit should not overwrite a newer one")
+	if appliedClient || merged || stored.Title == "stale" {
+		t.Fatalf("stale client push = applied %v merged %v title %q", appliedClient, merged, stored.Title)
 	}
 
 	got, err := s.TaskByID(ctx, "u1", "t1")
@@ -167,15 +169,15 @@ func TestTasksSince(t *testing.T) {
 		t.Fatalf("order = %v", []string{all[0].ID, all[1].ID, all[2].ID})
 	}
 
-	some, err := s.TasksSince(ctx, "u1", base.Add(time.Minute), 10)
+	some, _, _, _, err := s.ChangesSince(ctx, "u1", all[0].Rev, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(some) != 2 {
-		t.Fatalf("since = %d", len(some))
+	if len(some) != 2 || some[0].ID != "b" {
+		t.Fatalf("since = %+v", some)
 	}
 
-	page, err := s.TasksSince(ctx, "u1", time.Time{}, 2)
+	page, _, _, _, err := s.ChangesSince(ctx, "u1", 0, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,11 +208,19 @@ func TestMemories(t *testing.T) {
 	if applied, err := s.UpsertMemory(ctx, "u1", m); err != nil || !applied {
 		t.Fatalf("update: %v %v", applied, err)
 	}
+	got, err := s.MemoriesSince(ctx, "u1", time.Time{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Text != "下午三点提醒" || got[0].Rev == 0 {
+		t.Fatalf("memories = %+v", got)
+	}
 	stale := m
 	stale.Text = "stale"
-	stale.UpdatedAt = base.Add(-time.Hour)
-	if applied, err := s.UpsertMemory(ctx, "u1", stale); err != nil || applied {
-		t.Fatalf("stale update should lose: %v %v", applied, err)
+	stale.BaseRev = 1
+	stale.Fields = []string{shared.FieldText}
+	if _, applied, _, err := s.ApplyClientMemory(ctx, "u1", stale); err != nil || applied {
+		t.Fatalf("stale client push should lose: applied %v %v", applied, err)
 	}
 }
 

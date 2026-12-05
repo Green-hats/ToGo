@@ -39,6 +39,7 @@ export interface Draft {
   priority: Priority;
   dueAt?: string;
   remindAt?: string;
+  remindRepeat?: string;
   tags?: string[];
   list?: string;
   confidence?: number;
@@ -87,6 +88,16 @@ export interface MemoryView {
 export type Priority = number;
 
 /**
+ * ReminderNotice is a reminder the page shows when the system notification
+ * API is not available. The Go side emits it once per occurrence.
+ */
+export interface ReminderNotice {
+  title: string;
+  body: string;
+  taskId: string;
+}
+
+/**
  * Settings is what the user configures: where the cloud is, and how the app
  * behaves when nobody said otherwise.
  */
@@ -107,6 +118,11 @@ export interface Settings {
   reminderMinutes: number;
   /** Locale is the language the app speaks to the AI, such as "zh-Hans". */
   locale?: string;
+  /**
+   * TimeZone is the IANA zone the page reports, such as "Asia/Shanghai".
+   * Reminders are stored in UTC and stepped in this zone.
+   */
+  timeZone?: string;
 }
 
 export type Status = string;
@@ -136,6 +152,7 @@ export interface TaskInput {
   priority?: number;
   dueAt?: string;
   remindAt?: string;
+  remindRepeat?: string;
   tags?: string[];
   list?: string;
   source?: string;
@@ -158,6 +175,7 @@ export interface TaskView {
   priority: number;
   dueAt?: string;
   remindAt?: string;
+  remindRepeat?: string;
   tags?: string[];
   list?: string;
   doneAt?: string;
@@ -175,6 +193,15 @@ export interface TaskView {
   dueDay?: string;
   /** PriorityLabel is the priority as a word the UI shows. */
   priorityLabel?: string;
+}
+
+export interface TelegramStatus {
+  linked: boolean;
+  bot?: string;
+  url?: string;
+  code?: string;
+  expiresAt?: string;
+  chat?: string;
 }
 
 /** TranscriptResult is what speech recognition produced. */
@@ -247,6 +274,11 @@ export const Store = {
    * the checkboxes call.
    */
   setStatus: bind<[string, string], TaskView>("Store.SetStatus", (id: string, status: string) => [id, status]),
+  /**
+   * SetTimeZone records the zone the page resolved, and sends it on the next
+   * sync so the server steps repeating reminders in that zone.
+   */
+  setTimeZone: bind<[string], void>("Store.SetTimeZone", (tz: string) => [tz]),
   /** SignedIn reports whether the device holds a token for the configured cloud. */
   signedIn: bind<[], boolean>("Store.SignedIn", () => []),
   /** Tags returns the tags in use. */
@@ -272,6 +304,12 @@ export const Cloud = {
   state: bind<[], AuthState>("Cloud.State", () => []),
   /** Sync pushes and pulls now, and returns the state afterwards. */
   sync: bind<[], AuthState>("Cloud.Sync", () => []),
+  /** TelegramConnect asks the cloud for a one-time Telegram deep link. */
+  telegramConnect: bind<[], TelegramStatus>("Cloud.TelegramConnect", () => []),
+  /** TelegramDisconnect forgets the linked chat. */
+  telegramDisconnect: bind<[], void>("Cloud.TelegramDisconnect", () => []),
+  /** TelegramStatus reports whether the account is linked to a chat. */
+  telegramStatus: bind<[], TelegramStatus>("Cloud.TelegramStatus", () => []),
   /**
    * TestServer asks a cloud whether it is up and what it can do, without saving
    * the address or touching the signed-in session. It uses the same rules as
@@ -319,4 +357,6 @@ export const events = {
   tasksChanged: event<number>("tasks-changed"),
   /** SyncState carries the engine's state to the page. */
   syncState: event<SyncStatus>("sync-state"),
+  /** ReminderDue is the web-notification fallback for a due reminder. */
+  reminderDue: event<ReminderNotice>("reminder-due"),
 } as const;

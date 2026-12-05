@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 	priority   INTEGER NOT NULL DEFAULT 0,
 	due_at     INTEGER NOT NULL DEFAULT 0,
 	remind_at  INTEGER NOT NULL DEFAULT 0,
+	remind_repeat TEXT NOT NULL DEFAULT '',
 	tags       TEXT NOT NULL DEFAULT '',
 	list       TEXT NOT NULL DEFAULT '',
 	done_at    INTEGER NOT NULL DEFAULT 0,
@@ -101,8 +102,57 @@ CREATE TABLE IF NOT EXISTS outbox (
 	row_id  TEXT NOT NULL,
 	at      INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS reminder_seen (
+	task_id    TEXT NOT NULL,
+	occurrence INTEGER NOT NULL,
+	PRIMARY KEY (task_id, occurrence)
+);
 `
-	_, err := d.db.Exec(schema)
+	if _, err := d.db.Exec(schema); err != nil {
+		return err
+	}
+	columns := []struct{ table, column, decl string }{
+		{"tasks", "remind_repeat", "TEXT NOT NULL DEFAULT ''"},
+		{"tasks", "rev", "INTEGER NOT NULL DEFAULT 0"},
+		{"tasks", "base_rev", "INTEGER NOT NULL DEFAULT 0"},
+		{"tasks", "fields", "TEXT NOT NULL DEFAULT ''"},
+		{"tasks", "edit_seq", "INTEGER NOT NULL DEFAULT 0"},
+		{"memories", "rev", "INTEGER NOT NULL DEFAULT 0"},
+		{"memories", "base_rev", "INTEGER NOT NULL DEFAULT 0"},
+		{"memories", "fields", "TEXT NOT NULL DEFAULT ''"},
+		{"memories", "edit_seq", "INTEGER NOT NULL DEFAULT 0"},
+	}
+	for _, col := range columns {
+		if err := d.addColumn(col.table, col.column, col.decl); err != nil {
+			return err
+		}
+	}
+	return d.backfillSyncMeta()
+}
+
+// addColumn adds a column when an older database does not have it yet.
+func (d *DB) addColumn(table, column, decl string) error {
+	rows, err := d.db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = d.db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + decl)
 	return err
 }
 
@@ -170,41 +220,18 @@ func fromMillis(ms int64) time.Time {
 	return time.UnixMilli(ms).UTC()
 }
 
-// PutTask writes a task as given, marking it as a local change to push. A nil
-// time field is stored as the zero time, which JSON omits.
+// PutTask writes a task the user changed. The revision stays at the last
+// server revision; the changed fields are recorded so the next push can
+// merge instead of replacing the row.
 func (d *DB) PutTask(ctx context.Context, t shared.Task) error {
-	_, err := d.db.ExecContext(ctx, `
-INSERT INTO tasks (id, title, notes, status, priority, due_at, remind_at, tags, list, done_at, source, created_at, updated_at, deleted_at, dirty)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-ON CONFLICT(id) DO UPDATE SET
-	title = excluded.title, notes = excluded.notes, status = excluded.status,
-	priority = excluded.priority, due_at = excluded.due_at, remind_at = excluded.remind_at,
-	tags = excluded.tags, list = excluded.list, done_at = excluded.done_at, source = excluded.source,
-	created_at = excluded.created_at, updated_at = excluded.updated_at, deleted_at = excluded.deleted_at,
-	dirty = 1`,
-		t.ID, t.Title, t.Notes, string(t.Status), int(t.Priority), millis(t.DueAt), millis(t.RemindAt),
-		strings.Join(t.Tags, "\x1f"), t.List, millis(t.DoneAt), t.Source,
-		millis(t.CreatedAt), millis(t.UpdatedAt), millis(t.DeletedAt))
-	return err
+	return d.putTaskEdit(ctx, t)
 }
 
-// PutCleanTask stores a task from the cloud without marking it dirty: it is the
-// cloud's version, not a local change.
+// PutCleanTask stores a task from the cloud. A dirty local edit is rebased
+// onto it: fields this device changed are kept, the rest come from the cloud,
+// and a tombstone the device did not itself delete replaces the local row.
 func (d *DB) PutCleanTask(ctx context.Context, t shared.Task) error {
-	_, err := d.db.ExecContext(ctx, `
-INSERT INTO tasks (id, title, notes, status, priority, due_at, remind_at, tags, list, done_at, source, created_at, updated_at, deleted_at, dirty)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-ON CONFLICT(id) DO UPDATE SET
-	title = excluded.title, notes = excluded.notes, status = excluded.status,
-	priority = excluded.priority, due_at = excluded.due_at, remind_at = excluded.remind_at,
-	tags = excluded.tags, list = excluded.list, done_at = excluded.done_at, source = excluded.source,
-	created_at = excluded.created_at, updated_at = excluded.updated_at, deleted_at = excluded.deleted_at,
-	dirty = 0
-WHERE excluded.updated_at >= tasks.updated_at`,
-		t.ID, t.Title, t.Notes, string(t.Status), int(t.Priority), millis(t.DueAt), millis(t.RemindAt),
-		strings.Join(t.Tags, "\x1f"), t.List, millis(t.DoneAt), t.Source,
-		millis(t.CreatedAt), millis(t.UpdatedAt), millis(t.DeletedAt))
-	return err
+	return d.putTaskClean(ctx, t)
 }
 
 // Task reads one task by id.
@@ -248,7 +275,8 @@ func (d *DB) TasksSince(ctx context.Context, since time.Time, limit int) ([]shar
 	return d.queryTasks(ctx, taskColumns+` WHERE updated_at >= ? ORDER BY updated_at, id LIMIT ?`, millis(since), limit)
 }
 
-const taskColumns = `SELECT id, title, notes, status, priority, due_at, remind_at, tags, list, done_at, source, created_at, updated_at, deleted_at FROM tasks`
+const taskSelect = `SELECT id, title, notes, status, priority, due_at, remind_at, remind_repeat, tags, list, done_at, source, created_at, updated_at, deleted_at, rev`
+const taskColumns = taskSelect + ` FROM tasks`
 
 func (d *DB) queryTasks(ctx context.Context, query string, args ...any) ([]shared.Task, error) {
 	rows, err := d.db.QueryContext(ctx, query, args...)
@@ -273,9 +301,9 @@ func scanTask(row scanner) (shared.Task, error) {
 	var t shared.Task
 	var status, tags string
 	var priority int
-	var due, remind, done, created, updated, deleted int64
-	err := row.Scan(&t.ID, &t.Title, &t.Notes, &status, &priority, &due, &remind, &tags, &t.List,
-		&done, &t.Source, &created, &updated, &deleted)
+	var due, remind, done, created, updated, deleted, rev int64
+	err := row.Scan(&t.ID, &t.Title, &t.Notes, &status, &priority, &due, &remind, &t.RemindRepeat, &tags, &t.List,
+		&done, &t.Source, &created, &updated, &deleted, &rev)
 	if err != nil {
 		return shared.Task{}, err
 	}
@@ -287,6 +315,7 @@ func scanTask(row scanner) (shared.Task, error) {
 	t.CreatedAt = fromMillis(created)
 	t.UpdatedAt = fromMillis(updated)
 	t.DeletedAt = fromMillis(deleted)
+	t.Rev = rev
 	if tags != "" {
 		t.Tags = strings.Split(tags, "\x1f")
 	}
@@ -356,33 +385,14 @@ func (d *DB) distinctColumn(ctx context.Context, query string) ([]string, error)
 
 // ---- Memories ----
 
-// PutMemory writes a memory as given, marking it to push.
+// PutMemory writes a memory the user changed.
 func (d *DB) PutMemory(ctx context.Context, m shared.Memory) error {
-	_, err := d.db.ExecContext(ctx, `
-INSERT INTO memories (id, kind, text, tags, pinned, created_at, updated_at, deleted_at, dirty)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
-ON CONFLICT(id) DO UPDATE SET
-	kind = excluded.kind, text = excluded.text, tags = excluded.tags, pinned = excluded.pinned,
-	created_at = excluded.created_at, updated_at = excluded.updated_at, deleted_at = excluded.deleted_at,
-	dirty = 1`,
-		m.ID, string(m.Kind), m.Text, strings.Join(m.Tags, "\x1f"), boolInt(m.Pinned),
-		millis(m.CreatedAt), millis(m.UpdatedAt), millis(m.DeletedAt))
-	return err
+	return d.putMemoryEdit(ctx, m)
 }
 
 // PutCleanMemory stores a memory from the cloud.
 func (d *DB) PutCleanMemory(ctx context.Context, m shared.Memory) error {
-	_, err := d.db.ExecContext(ctx, `
-INSERT INTO memories (id, kind, text, tags, pinned, created_at, updated_at, deleted_at, dirty)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
-ON CONFLICT(id) DO UPDATE SET
-	kind = excluded.kind, text = excluded.text, tags = excluded.tags, pinned = excluded.pinned,
-	created_at = excluded.created_at, updated_at = excluded.updated_at, deleted_at = excluded.deleted_at,
-	dirty = 0
-WHERE excluded.updated_at >= memories.updated_at`,
-		m.ID, string(m.Kind), m.Text, strings.Join(m.Tags, "\x1f"), boolInt(m.Pinned),
-		millis(m.CreatedAt), millis(m.UpdatedAt), millis(m.DeletedAt))
-	return err
+	return d.putMemoryClean(ctx, m)
 }
 
 // Memory reads one memory by id, tombstones included.
@@ -427,7 +437,8 @@ func (d *DB) MarkMemoriesClean(ctx context.Context, ids []string, updatedAt time
 	return err
 }
 
-const memoryColumns = `SELECT id, kind, text, tags, pinned, created_at, updated_at, deleted_at FROM memories`
+const memorySelect = `SELECT id, kind, text, tags, pinned, created_at, updated_at, deleted_at, rev`
+const memoryColumns = memorySelect + ` FROM memories`
 
 func (d *DB) queryMemories(ctx context.Context, query string, args ...any) ([]shared.Memory, error) {
 	rows, err := d.db.QueryContext(ctx, query, args...)
@@ -440,8 +451,8 @@ func (d *DB) queryMemories(ctx context.Context, query string, args ...any) ([]sh
 		var m shared.Memory
 		var kind, tags string
 		var pinned int
-		var created, updated, deleted int64
-		if err := rows.Scan(&m.ID, &kind, &m.Text, &tags, &pinned, &created, &updated, &deleted); err != nil {
+		var created, updated, deleted, rev int64
+		if err := rows.Scan(&m.ID, &kind, &m.Text, &tags, &pinned, &created, &updated, &deleted, &rev); err != nil {
 			return nil, err
 		}
 		m.Kind = shared.MemoryKind(kind)
@@ -453,6 +464,7 @@ func (d *DB) queryMemories(ctx context.Context, query string, args ...any) ([]sh
 		m.CreatedAt = fromMillis(created)
 		m.UpdatedAt = fromMillis(updated)
 		m.DeletedAt = fromMillis(deleted)
+		m.Rev = rev
 		out = append(out, m)
 	}
 	return out, rows.Err()
@@ -478,6 +490,22 @@ func sortStrings(s []string) {
 			s[j], s[j-1] = s[j-1], s[j]
 		}
 	}
+}
+
+// ReminderSeen reports whether this occurrence was already announced on this
+// device. The key is the reminder's millisecond time, so the next repeat,
+// which carries a new time, is announced again.
+func (d *DB) ReminderSeen(ctx context.Context, taskID string, occurrence int64) (bool, error) {
+	var n int
+	err := d.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reminder_seen WHERE task_id = ? AND occurrence = ?`, taskID, occurrence).Scan(&n)
+	return n > 0, err
+}
+
+// MarkReminderSeen records an occurrence so a restart does not announce it again.
+func (d *DB) MarkReminderSeen(ctx context.Context, taskID string, occurrence int64) error {
+	_, err := d.db.ExecContext(ctx, `INSERT INTO reminder_seen (task_id, occurrence) VALUES (?, ?)
+ON CONFLICT(task_id, occurrence) DO NOTHING`, taskID, occurrence)
+	return err
 }
 
 // ErrNoTask is what Task returns when nothing matches.

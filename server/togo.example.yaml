@@ -55,3 +55,12 @@ asr:
   base_url: https://api.deepseek.com
   api_key: "${TOGO_AI_API_KEY:-}"
   timeout: 90s
+
+# Telegram 机器人。不填 token 就不连接：提醒只留在各台设备上。
+# 向 @BotFather 发 /newbot 拿到 token，不要写进文件。
+# 更新用 getUpdates 长轮询，不需要公网 HTTPS，适合自建。
+telegram:
+  token: "${TOGO_TELEGRAM_TOKEN:-}"
+  # token 为空时才用。变量名按部署环境改。
+  # token_env: TOGO_TELEGRAM_BOT_TOKEN
+  poll_timeout: 25s

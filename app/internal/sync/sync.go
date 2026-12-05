@@ -4,15 +4,14 @@
 // The engine is deliberately simple, because the hard part of syncing a todo
 // list is not the transport but the conflicts:
 //
-//   - A row's UpdatedAt is its version. Push sends the rows this device
-//     changed since the last successful push, the cloud keeps the newest
-//     version of each and rejects older ones, and the next pull brings the
-//     winners back so that the losing device adopts them.
+//   - A row's revision is assigned by the server and only increases. A push
+//     names the revision it was based on. The server stores it when that is
+//     still current, merges fields when it is not, and refuses a stale
+//     whole-row replace. A client's clock is not a version.
 //   - A deletion is a tombstone, kept in the log, so that it travels like any
-//     other change.
-//   - The cursor is the cloud's clock, not the device's. A device whose clock
-//     runs an hour fast would otherwise skip everything the cloud wrote in
-//     that hour.
+//     other change. A stale push cannot clear one.
+//   - The cursor is the highest server revision the device has stored. A
+//     device whose clock runs fast cannot skip what the server wrote.
 //
 // Everything is best effort: a push that fails leaves the rows dirty and the
 // next tick tries again, so a laptop that slept through a flight catches up
@@ -28,6 +27,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"strconv"
 	"strings"
 	stdsync "sync"
 	"time"
@@ -50,6 +50,8 @@ type Client struct {
 	HTTP *http.Client
 	// UserAgent names the device in the server's logs.
 	UserAgent string
+	// TZ is the user's IANA time zone, sent so the server can step reminders.
+	TZ string
 }
 
 // URL is the configured cloud, or "" when the app is local-only.
@@ -81,6 +83,16 @@ func (c *Client) setBaseURL(base string) {
 	c.mu.Unlock()
 }
 
+// SetTZ records the user's IANA zone. Later requests send it as X-ToGo-TZ.
+func (c *Client) SetTZ(tz string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.TZ = tz
+	c.mu.Unlock()
+}
+
 // takeToken forgets the in-memory token and returns what it was.
 func (c *Client) takeToken() string {
 	c.mu.Lock()
@@ -95,6 +107,7 @@ type creds struct {
 	baseURL   string
 	token     string
 	userAgent string
+	tz        string
 	http      *http.Client
 }
 
@@ -109,6 +122,7 @@ func (c *Client) creds() creds {
 		baseURL:   strings.TrimRight(c.BaseURL, "/"),
 		token:     c.Token,
 		userAgent: c.UserAgent,
+		tz:        c.TZ,
 		http:      hc,
 	}
 }
@@ -144,6 +158,9 @@ func (c *Client) call(ctx context.Context, method, path string, body, out any) e
 	req.Header.Set("Authorization", "Bearer "+cred.token)
 	if cred.userAgent != "" {
 		req.Header.Set("User-Agent", cred.userAgent)
+	}
+	if cred.tz != "" {
+		req.Header.Set("X-ToGo-TZ", cred.tz)
 	}
 	res, err := cred.http.Do(req)
 	if err != nil {
@@ -252,6 +269,25 @@ func (c *Client) callPublic(ctx context.Context, method, path string, body, out 
 	return json.Unmarshal(payload, out)
 }
 
+// TelegramConnect asks the cloud for a one-time link to the bot.
+func (c *Client) TelegramConnect(ctx context.Context) (shared.TelegramStatus, error) {
+	var status shared.TelegramStatus
+	err := c.call(ctx, http.MethodPost, "/api/v1/telegram/link", map[string]any{}, &status)
+	return status, err
+}
+
+// TelegramStatus reports whether this account's chat is linked.
+func (c *Client) TelegramStatus(ctx context.Context) (shared.TelegramStatus, error) {
+	var status shared.TelegramStatus
+	err := c.call(ctx, http.MethodGet, "/api/v1/telegram/link", nil, &status)
+	return status, err
+}
+
+// TelegramDisconnect forgets the linked chat.
+func (c *Client) TelegramDisconnect(ctx context.Context) error {
+	return c.call(ctx, http.MethodDelete, "/api/v1/telegram/link", nil, nil)
+}
+
 // Analyze asks the cloud's assistant to parse text into drafts.
 func (c *Client) Analyze(ctx context.Context, req shared.AnalyzeRequest) (shared.AnalyzeResult, error) {
 	var answer shared.AnalyzeResponse
@@ -326,13 +362,10 @@ func (c *Client) Push(ctx context.Context, tasks []shared.Task, memories []share
 	return result, err
 }
 
-// Pull downloads what changed after the cursor.
-func (c *Client) Pull(ctx context.Context, since time.Time, limit int) (shared.Snapshot, error) {
+// Pull downloads rows whose server revision is greater than sinceRev.
+func (c *Client) Pull(ctx context.Context, sinceRev int64, limit int) (shared.Snapshot, error) {
 	var snap shared.Snapshot
-	q := shared.PullQuery{Limit: limit}
-	if !since.IsZero() {
-		q.Since = since.UTC().Format(time.RFC3339Nano)
-	}
+	q := shared.PullQuery{SinceRev: sinceRev, Limit: limit}
 	err := c.call(ctx, http.MethodPost, "/api/v1/sync/pull", q, &snap)
 	return snap, err
 }
@@ -575,78 +608,97 @@ func (e *Engine) push(ctx context.Context, gen uint64) (int, error) {
 		if e.generationNow() != gen {
 			return total, errStaleSync
 		}
-		tasks, err := e.DB.DirtyTasks(ctx, 200)
+		tasks, err := e.DB.OutboxTasks(ctx, 200)
 		if err != nil {
 			return total, err
 		}
-		memories, err := e.DB.DirtyMemories(ctx, 200)
+		memories, err := e.DB.OutboxMemories(ctx, 200)
 		if err != nil {
 			return total, err
 		}
 		if len(tasks) == 0 && len(memories) == 0 {
 			return total, nil
 		}
-		result, err := e.Client.Push(ctx, tasks, memories)
+		bodyTasks := make([]shared.Task, len(tasks))
+		for i, row := range tasks {
+			bodyTasks[i] = row.Task
+		}
+		bodyMemories := make([]shared.Memory, len(memories))
+		for i, row := range memories {
+			bodyMemories[i] = row.Memory
+		}
+		result, err := e.Client.Push(ctx, bodyTasks, bodyMemories)
 		if err != nil {
 			if e.generationNow() != gen {
 				return total, errStaleSync
 			}
 			return total, err
 		}
-		// Clear the flag of what the cloud kept. A rejected row stays dirty
-		// until the pull overwrites it with the cloud's newer version, which
-		// PutClean* does without setting the flag again.
-		accepted := acceptedIDs(len(tasks), result.TasksRejected, func(i int) string { return tasks[i].ID })
-		acceptedMemories := acceptedIDs(len(memories), result.MemoriesRejected, func(i int) string { return memories[i].ID })
-		if err := e.commitPush(ctx, gen, accepted, acceptedMemories, result.ServerTime); err != nil {
+		if err := e.commitPush(ctx, gen, tasks, memories, result); err != nil {
 			return total, err
 		}
 		total += result.TasksApplied + result.MemoriesApplied
-		// Everything was rejected, which means the cloud has newer versions:
-		// stop pushing and let the pull bring them.
-		if len(accepted) == 0 && len(acceptedMemories) == 0 {
+		appliedTasks := 0
+		for _, row := range result.TaskResults {
+			if row.Applied {
+				appliedTasks++
+			}
+		}
+		appliedMemories := 0
+		for _, row := range result.MemoryResults {
+			if row.Applied {
+				appliedMemories++
+			}
+		}
+		if appliedTasks == 0 && appliedMemories == 0 {
 			return total, nil
 		}
 	}
 }
 
-func acceptedIDs(n int, rejected []string, idAt func(int) string) []string {
-	bad := make(map[string]struct{}, len(rejected))
-	for _, id := range rejected {
-		bad[id] = struct{}{}
-	}
-	out := make([]string, 0, n)
-	for i := 0; i < n; i++ {
-		id := idAt(i)
-		if _, skip := bad[id]; !skip {
-			out = append(out, id)
-		}
-	}
-	return out
-}
-
-// commitPush clears dirty flags only while this sync is still current. A
-// server change in between leaves the rows dirty for the next sign-in.
-func (e *Engine) commitPush(ctx context.Context, gen uint64, taskIDs, memoryIDs []string, at time.Time) error {
+// commitPush records each row's result only while this sync is still current.
+func (e *Engine) commitPush(ctx context.Context, gen uint64, tasks []local.OutboxTask, memories []local.OutboxMemory, result shared.PushResult) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.generation != gen || e.switching {
 		return errStaleSync
 	}
-	if err := e.DB.MarkTasksClean(ctx, taskIDs, at); err != nil {
-		return err
+	byTask := map[string]shared.RowResult{}
+	for _, row := range result.TaskResults {
+		byTask[row.ID] = row
 	}
-	return e.DB.MarkMemoriesClean(ctx, memoryIDs, at)
+	for _, sent := range tasks {
+		row, ok := byTask[sent.Task.ID]
+		if !ok {
+			row = shared.RowResult{ID: sent.Task.ID}
+		}
+		if err := e.DB.AckTask(ctx, local.TaskAck{
+			ID: sent.Task.ID, Rev: row.Rev, EditSeq: sent.EditSeq, Applied: row.Applied, Merged: row.Merged, Task: row.Task,
+		}); err != nil {
+			return err
+		}
+	}
+	byMemory := map[string]shared.RowResult{}
+	for _, row := range result.MemoryResults {
+		byMemory[row.ID] = row
+	}
+	for _, sent := range memories {
+		row, ok := byMemory[sent.Memory.ID]
+		if !ok {
+			row = shared.RowResult{ID: sent.Memory.ID}
+		}
+		if err := e.DB.AckMemory(ctx, local.MemoryAck{
+			ID: sent.Memory.ID, Rev: row.Rev, EditSeq: sent.EditSeq, Applied: row.Applied, Merged: row.Merged, Memory: row.Memory,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // pull downloads the cloud's changes page by page.
 func (e *Engine) pull(ctx context.Context, gen uint64) (int, error) {
-	var since time.Time
-	if raw, _ := e.DB.Get(CursorKey); raw != "" {
-		if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
-			since = t
-		}
-	}
+	since := cursorRev(e.DB)
 	total := 0
 	for pages := 0; pages < 50; pages++ {
 		if e.generationNow() != gen {
@@ -664,12 +716,32 @@ func (e *Engine) pull(ctx context.Context, gen uint64) (int, error) {
 			return total, err
 		}
 		total += n
-		since = snap.ServerTime
+		if snap.Cursor > since {
+			since = snap.Cursor
+		}
 		if !snap.MoreTasks && !snap.MoreMemories {
 			break
 		}
 	}
 	return total, nil
+}
+
+// cursorRev reads the stored revision cursor. A cursor left by an older
+// build is a timestamp; that device pulls from the beginning once, which
+// cannot skip a row.
+func cursorRev(db *local.DB) int64 {
+	raw, _ := db.Get(CursorKey)
+	if raw == "" {
+		return 0
+	}
+	var n int64
+	for _, c := range raw {
+		if c < '0' || c > '9' {
+			return 0
+		}
+		n = n*10 + int64(c-'0')
+	}
+	return n
 }
 
 // commitPull writes one page only when this sync is still the current one.
@@ -692,7 +764,7 @@ func (e *Engine) commitPull(ctx context.Context, gen uint64, snap shared.Snapsho
 		}
 		n++
 	}
-	if err := e.DB.Set(CursorKey, snap.ServerTime.UTC().Format(time.RFC3339Nano)); err != nil {
+	if err := e.DB.Set(CursorKey, strconv.FormatInt(snap.Cursor, 10)); err != nil {
 		return n, err
 	}
 	return n, nil

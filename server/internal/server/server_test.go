@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"togo/parser"
+	"togo/server/internal/telegram"
 	"togo/server/store"
 	"togo/shared"
 )
@@ -238,6 +239,9 @@ func TestPushAndPull(t *testing.T) {
 	if pushed.TasksApplied != 1 || pushed.MemoriesApplied != 1 || len(pushed.TasksRejected) != 0 {
 		t.Fatalf("push = %+v", pushed)
 	}
+	if len(pushed.TaskResults) != 1 || pushed.TaskResults[0].Rev == 0 {
+		t.Fatalf("push results = %+v", pushed.TaskResults)
+	}
 
 	var snap shared.Snapshot
 	if code := f.do(http.MethodPost, "/api/v1/sync/pull", session.Token, shared.PullQuery{}, nil, &snap); code != http.StatusOK {
@@ -250,7 +254,8 @@ func TestPushAndPull(t *testing.T) {
 		t.Fatalf("memories = %+v", snap.Memories)
 	}
 
-	// An older edit loses, and the push says so.
+	// A whole-row push based on nothing, with a clock in the past, does not
+	// replace the stored row.
 	stale := task
 	stale.Title = "旧的标题"
 	stale.UpdatedAt = created.Add(-time.Hour)
@@ -262,34 +267,32 @@ func TestPushAndPull(t *testing.T) {
 		t.Fatalf("stale push = %+v", again)
 	}
 
-	// A pull from the cursor the push returned sees nothing new.
-	if code := f.do(http.MethodPost, "/api/v1/sync/pull", session.Token, shared.PullQuery{
-		Since: pushed.ServerTime.Format(time.RFC3339Nano),
-	}, nil, &snap); code != http.StatusOK {
+	// A pull from the revision cursor does not return the same rows again.
+	if code := f.do(http.MethodPost, "/api/v1/sync/pull", session.Token, shared.PullQuery{SinceRev: snap.Cursor}, nil, &snap); code != http.StatusOK {
 		t.Fatalf("incremental pull status = %d", code)
 	}
-	if len(snap.Tasks) != 1 {
-		t.Fatalf("a pull from the cursor returns the tie, got %d tasks", len(snap.Tasks))
+	if len(snap.Tasks) != 0 {
+		t.Fatalf("a pull from the cursor should be empty, got %+v", snap.Tasks)
 	}
 
-	// A later edit appears after the cursor.
+	// A later edit, based on the stored revision, appears after that cursor.
+	cursor := snap.Cursor
 	f.now = f.now.Add(time.Minute)
 	updated := task
 	updated.Title = "交周报（新版）"
 	updated.Status = shared.StatusDone
 	updated.DoneAt = f.now
-	updated.UpdatedAt = f.now
+	updated.UpdatedAt = time.Date(1999, 1, 1, 0, 0, 0, 0, time.UTC)
+	updated.BaseRev = pushed.TaskResults[0].Rev
 	if code := f.do(http.MethodPost, "/api/v1/sync/push", session.Token, shared.PushRequest{Tasks: []shared.Task{updated}}, nil, nil); code != http.StatusOK {
 		t.Fatalf("update status = %d", code)
 	}
-	if code := f.do(http.MethodPost, "/api/v1/sync/pull", session.Token, shared.PullQuery{
-		Since: pushed.ServerTime.Format(time.RFC3339Nano),
-	}, nil, &snap); code != http.StatusOK {
+	if code := f.do(http.MethodPost, "/api/v1/sync/pull", session.Token, shared.PullQuery{SinceRev: cursor}, nil, &snap); code != http.StatusOK {
 		t.Fatalf("pull status = %d", code)
 	}
 	found := false
 	for _, got := range snap.Tasks {
-		if got.ID == "t-1" && got.Status == shared.StatusDone {
+		if got.ID == "t-1" && got.Status == shared.StatusDone && got.Title == "交周报（新版）" {
 			found = true
 		}
 	}
@@ -324,9 +327,6 @@ func TestPushValidation(t *testing.T) {
 		Tasks: []shared.Task{{Title: "no id"}},
 	}, nil, nil); code != http.StatusBadRequest {
 		t.Fatalf("missing id status = %d", code)
-	}
-	if code := f.do(http.MethodPost, "/api/v1/sync/pull", session.Token, shared.PullQuery{Since: "yesterday"}, nil, nil); code != http.StatusBadRequest {
-		t.Fatalf("bad cursor status = %d", code)
 	}
 }
 
@@ -412,6 +412,43 @@ func TestServerRecoversFromPanic(t *testing.T) {
 	s.ServeHTTP(rec, req)
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d", rec.Code)
+	}
+}
+
+func TestTelegramLinkEndpoint(t *testing.T) {
+	f := newFixture(t, func(cfg *Config) {
+		cfg.TelegramToken = "test-token"
+		cfg.BotUsername = func(context.Context) (string, error) { return "togo_bot", nil }
+	})
+	session := f.register("ada@example.com")
+	var status shared.TelegramStatus
+	if code := f.do(http.MethodPost, "/api/v1/telegram/link", session.Token, map[string]any{}, nil, &status); code != http.StatusOK {
+		t.Fatalf("connect: status %d", code)
+	}
+	if status.URL != telegram.StartURL("togo_bot", status.Code) || status.Code == "" {
+		t.Fatalf("link = %+v", status)
+	}
+	if _, err := f.db.RedeemTelegramCode(context.Background(), status.Code, 42, "ada", f.now); err != nil {
+		t.Fatal(err)
+	}
+	var got shared.TelegramStatus
+	if code := f.do(http.MethodGet, "/api/v1/telegram/link", session.Token, nil, nil, &got); code != http.StatusOK || !got.Linked || got.Chat != "ada" {
+		t.Fatalf("status %d %+v", code, got)
+	}
+	if _, err := f.db.RedeemTelegramCode(context.Background(), status.Code, 7, "other", f.now.Add(time.Minute)); err == nil {
+		t.Fatal("a spent code should not link another chat")
+	}
+	if code := f.do(http.MethodDelete, "/api/v1/telegram/link", session.Token, nil, nil, nil); code != http.StatusNoContent {
+		t.Fatalf("disconnect: status %d", code)
+	}
+	if code := f.do(http.MethodGet, "/api/v1/telegram/link", session.Token, nil, nil, &got); code != http.StatusOK || got.Linked {
+		t.Fatalf("after disconnect: %d %+v", code, got)
+	}
+
+	plain := newFixture(t)
+	session = plain.register("bea@example.com")
+	if code := plain.do(http.MethodPost, "/api/v1/telegram/link", session.Token, map[string]any{}, nil, nil); code != http.StatusServiceUnavailable {
+		t.Fatalf("unconfigured connect: status %d", code)
 	}
 }
 

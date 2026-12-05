@@ -663,12 +663,20 @@ body[data-screen="home"] .boot { display: none; }
   position: absolute;
   right: 0;
   bottom: 48px;
-  min-width: 160px;
+  min-width: 200px;
   padding: 8px 0;
   border-radius: var(--md-shape-md);
   background: var(--md-sys-color-surface-container);
   box-shadow: var(--md-elevation-2);
 }
+
+.menu__status {
+  margin: -4px 16px 8px;
+  font-size: 0.75rem;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.menu__status:empty { display: none; }
 
 .menu__item {
   display: block;

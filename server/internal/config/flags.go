@@ -49,6 +49,7 @@ func parseArgs(args []string, output io.Writer) (Invocation, error) {
 	asrModel := fs.String("asr-model", "", "transcription model, for an OpenAI-compatible endpoint")
 	asrProtocol := fs.String("asr-protocol", "", "deprecated name of -asr-provider: deepseek or openai")
 	asrPerDay := fs.Int("asr-per-day", 0, "transcriptions one account may make a day")
+	telegramToken := fs.String("telegram-token", "", "Telegram bot token (overrides telegram.token)")
 
 	if err := fs.Parse(args); err != nil {
 		return Invocation{}, err
@@ -112,6 +113,9 @@ func parseArgs(args []string, output io.Writer) (Invocation, error) {
 	}
 	if set["asr-per-day"] {
 		inv.Flags.ASRPerDay = asrPerDay
+	}
+	if set["telegram-token"] {
+		inv.Flags.TelegramToken = telegramToken
 	}
 	return inv, nil
 }

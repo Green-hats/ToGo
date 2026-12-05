@@ -20,6 +20,7 @@ type fakeCloud struct {
 	now     time.Time
 	tasks   map[string]shared.Task
 	order   []string
+	nextRev int64
 	pushLog []shared.PushRequest
 	// reject makes every push report the row as rejected, as the real server
 	// does when it holds a newer version.
@@ -44,7 +45,31 @@ func (f *fakeCloud) handler() http.Handler {
 			f.t.Fatal(err)
 		}
 		f.pushLog = append(f.pushLog, req)
-		writeJSON(w, shared.PushResult{ServerTime: f.now})
+		result := shared.PushResult{ServerTime: f.now}
+		for _, task := range req.Tasks {
+			if f.reject {
+				result.TasksRejected = append(result.TasksRejected, task.ID)
+				result.TaskResults = append(result.TaskResults, shared.RowResult{ID: task.ID, Task: &task})
+				continue
+			}
+			if f.nextRev == 0 {
+				f.nextRev = 1
+			}
+			rev := f.nextRev
+			f.nextRev++
+			stored := task
+			stored.Rev = rev
+			stored.BaseRev = 0
+			stored.Fields = nil
+			f.tasks[task.ID] = stored
+			if !containsID(f.order, task.ID) {
+				f.order = append(f.order, task.ID)
+			}
+			result.TasksApplied++
+			copy := stored
+			result.TaskResults = append(result.TaskResults, shared.RowResult{ID: task.ID, Rev: rev, Applied: true, Task: &copy})
+		}
+		writeJSON(w, result)
 	})
 	mux.HandleFunc("POST /api/v1/sync/pull", func(w http.ResponseWriter, r *http.Request) {
 		if f.unauthorized {
@@ -53,24 +78,32 @@ func (f *fakeCloud) handler() http.Handler {
 		}
 		var q shared.PullQuery
 		_ = json.NewDecoder(r.Body).Decode(&q)
-		snap := shared.Snapshot{ServerTime: f.now, Tasks: []shared.Task{}, Memories: []shared.Memory{}}
+		snap := shared.Snapshot{ServerTime: f.now, Cursor: q.SinceRev, Tasks: []shared.Task{}, Memories: []shared.Memory{}}
 		for _, id := range f.order {
 			task := f.tasks[id]
-			if q.Since == "" {
-				snap.Tasks = append(snap.Tasks, task)
+			if task.Rev == 0 {
+				task.Rev = 1
+			}
+			if task.Rev <= q.SinceRev {
 				continue
 			}
-			since, err := time.Parse(time.RFC3339Nano, q.Since)
-			if err != nil {
-				f.t.Fatal(err)
-			}
-			if !task.UpdatedAt.Before(since) {
-				snap.Tasks = append(snap.Tasks, task)
+			snap.Tasks = append(snap.Tasks, task)
+			if task.Rev > snap.Cursor {
+				snap.Cursor = task.Rev
 			}
 		}
 		writeJSON(w, snap)
 	})
 	return mux
+}
+
+func containsID(ids []string, id string) bool {
+	for _, existing := range ids {
+		if existing == id {
+			return true
+		}
+	}
+	return false
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -132,7 +165,7 @@ func TestSyncPullsRemoteChanges(t *testing.T) {
 
 	remote := shared.Task{
 		ID: "t2", Title: "买牛奶", Status: shared.StatusOpen,
-		CreatedAt: cloud.now, UpdatedAt: cloud.now,
+		CreatedAt: cloud.now, UpdatedAt: cloud.now, Rev: 1,
 	}
 	cloud.tasks["t2"] = remote
 	cloud.order = append(cloud.order, "t2")
@@ -167,7 +200,7 @@ func TestSyncCursorSkipsOldRows(t *testing.T) {
 	ctx := context.Background()
 
 	old := shared.Task{ID: "old", Title: "旧的", Status: shared.StatusOpen,
-		CreatedAt: cloud.now.Add(-time.Hour), UpdatedAt: cloud.now.Add(-time.Hour)}
+		CreatedAt: cloud.now.Add(-time.Hour), UpdatedAt: cloud.now.Add(-time.Hour), Rev: 1}
 	cloud.tasks["old"] = old
 	cloud.order = append(cloud.order, "old")
 
@@ -230,8 +263,8 @@ func TestPullPagesThroughMore(t *testing.T) {
 	cloud := newFakeCloud(t)
 	engine := newEngine(t, cloud)
 	ctx := context.Background()
-	cloud.tasks["a"] = shared.Task{ID: "a", Title: "a", UpdatedAt: cloud.now, CreatedAt: cloud.now}
-	cloud.tasks["b"] = shared.Task{ID: "b", Title: "b", UpdatedAt: cloud.now, CreatedAt: cloud.now}
+	cloud.tasks["a"] = shared.Task{ID: "a", Title: "a", UpdatedAt: cloud.now, CreatedAt: cloud.now, Rev: 1}
+	cloud.tasks["b"] = shared.Task{ID: "b", Title: "b", UpdatedAt: cloud.now, CreatedAt: cloud.now, Rev: 2}
 	cloud.order = []string{"a", "b"}
 	pulled, err := engine.Sync(ctx)
 	if err != nil {

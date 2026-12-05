@@ -16,16 +16,17 @@ import (
 // and "leave the time alone" have to be tellable apart between the two calls
 // the editor makes, and because a cleared date input sends nothing at all.
 type TaskInput struct {
-	ID       string   `json:"id,omitempty"`
-	Title    string   `json:"title"`
-	Notes    string   `json:"notes,omitempty"`
-	Status   string   `json:"status,omitempty"`
-	Priority *int     `json:"priority,omitempty"`
-	DueAt    *string  `json:"dueAt,omitempty"`
-	RemindAt *string  `json:"remindAt,omitempty"`
-	Tags     []string `json:"tags,omitempty"`
-	List     string   `json:"list,omitempty"`
-	Source   string   `json:"source,omitempty"`
+	ID           string   `json:"id,omitempty"`
+	Title        string   `json:"title"`
+	Notes        string   `json:"notes,omitempty"`
+	Status       string   `json:"status,omitempty"`
+	Priority     *int     `json:"priority,omitempty"`
+	DueAt        *string  `json:"dueAt,omitempty"`
+	RemindAt     *string  `json:"remindAt,omitempty"`
+	RemindRepeat *string  `json:"remindRepeat,omitempty"`
+	Tags         []string `json:"tags,omitempty"`
+	List         string   `json:"list,omitempty"`
+	Source       string   `json:"source,omitempty"`
 }
 
 // MemoryInput is what the page sends to create or change a memory.
@@ -68,6 +69,9 @@ func (in TaskInput) apply(t *shared.Task, now time.Time) error {
 			return err
 		}
 		t.RemindAt = at
+	}
+	if in.RemindRepeat != nil {
+		t.RemindRepeat = shared.NormalizeRepeat(*in.RemindRepeat)
 	}
 	// No tags and an empty list of tags mean the same thing here, so the input
 	// always wins: the editor shows every tag the task has.
@@ -122,19 +126,20 @@ func parseOptionalTime(s string) (time.Time, error) {
 // TypeScript client describes a flat struct faithfully and an embedded one
 // less so.
 type TaskView struct {
-	ID        string   `json:"id"`
-	Title     string   `json:"title"`
-	Notes     string   `json:"notes,omitempty"`
-	Status    string   `json:"status"`
-	Priority  int      `json:"priority"`
-	DueAt     string   `json:"dueAt,omitempty"`
-	RemindAt  string   `json:"remindAt,omitempty"`
-	Tags      []string `json:"tags,omitempty"`
-	List      string   `json:"list,omitempty"`
-	DoneAt    string   `json:"doneAt,omitempty"`
-	Source    string   `json:"source,omitempty"`
-	CreatedAt string   `json:"createdAt"`
-	UpdatedAt string   `json:"updatedAt"`
+	ID           string   `json:"id"`
+	Title        string   `json:"title"`
+	Notes        string   `json:"notes,omitempty"`
+	Status       string   `json:"status"`
+	Priority     int      `json:"priority"`
+	DueAt        string   `json:"dueAt,omitempty"`
+	RemindAt     string   `json:"remindAt,omitempty"`
+	RemindRepeat string   `json:"remindRepeat,omitempty"`
+	Tags         []string `json:"tags,omitempty"`
+	List         string   `json:"list,omitempty"`
+	DoneAt       string   `json:"doneAt,omitempty"`
+	Source       string   `json:"source,omitempty"`
+	CreatedAt    string   `json:"createdAt"`
+	UpdatedAt    string   `json:"updatedAt"`
 
 	// Overdue says the due time passed and the task is not done.
 	Overdue bool `json:"overdue"`
@@ -150,19 +155,20 @@ type TaskView struct {
 // viewFor decorates a task for the UI.
 func viewFor(t shared.Task, now time.Time) TaskView {
 	view := TaskView{
-		ID:        t.ID,
-		Title:     t.Title,
-		Notes:     t.Notes,
-		Status:    string(t.Status),
-		Priority:  int(t.Priority),
-		DueAt:     timeString(t.DueAt),
-		RemindAt:  timeString(t.RemindAt),
-		Tags:      t.Tags,
-		List:      t.List,
-		DoneAt:    timeString(t.DoneAt),
-		Source:    t.Source,
-		CreatedAt: timeString(t.CreatedAt),
-		UpdatedAt: timeString(t.UpdatedAt),
+		ID:           t.ID,
+		Title:        t.Title,
+		Notes:        t.Notes,
+		Status:       string(t.Status),
+		Priority:     int(t.Priority),
+		DueAt:        timeString(t.DueAt),
+		RemindAt:     timeString(t.RemindAt),
+		RemindRepeat: t.RemindRepeat,
+		Tags:         t.Tags,
+		List:         t.List,
+		DoneAt:       timeString(t.DoneAt),
+		Source:       t.Source,
+		CreatedAt:    timeString(t.CreatedAt),
+		UpdatedAt:    timeString(t.UpdatedAt),
 	}
 	view.PriorityLabel = priorityLabel(t.Priority)
 	if t.DueAt.IsZero() || t.Deleted() {

@@ -98,6 +98,10 @@
 
       <div class="account">
         <div class="menu" id="account-menu" role="menu" hidden>
+          <div class="menu__row">
+            <button type="button" class="menu__item" id="telegram-connect" role="menuitem">连接 Telegram</button>
+            <p class="menu__status" id="telegram-status"></p>
+          </div>
           <button type="button" class="menu__item" id="logout" role="menuitem">退出登录</button>
         </div>
         <button
@@ -142,6 +146,25 @@
             </label>
           </div>
           <p class="due-preview" id="edit-preview"></p>
+          <div class="field-row">
+            <label class="field">
+              <span class="field__label">提醒日期</span>
+              <input id="edit-remind-date" type="text" inputmode="numeric" placeholder="年-月-日" autocomplete="off" spellcheck="false" />
+            </label>
+            <label class="field">
+              <span class="field__label">提醒时间</span>
+              <input id="edit-remind-time" type="text" inputmode="numeric" placeholder="时:分" maxlength="5" autocomplete="off" spellcheck="false" />
+            </label>
+          </div>
+          <p class="due-preview" id="edit-remind-preview"></p>
+          <label class="field">
+            <span class="field__label">重复</span>
+            <select id="edit-repeat">
+              <option value="">不重复</option>
+              <option value="daily">每天</option>
+              <option value="weekly">每周</option>
+            </select>
+          </label>
           <label class="field">
             <span class="field__label">优先级</span>
             <select id="edit-priority">
