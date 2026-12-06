@@ -344,8 +344,22 @@ import "material/styles/typography"; // 字号阶梯
 import "./style.css";                // 应用自己的规则，放最后
 ```
 
+- **控件是 md3.io 的 web components，不是手写的**：`<m-text-field>`、`<m-button>`、`<m-checkbox>`、`<m-icon-button>`、`<m-snackbar>`。涟漪、状态层、动效都是库的默认行为。
 - **颜色**：`app/src/theme.ts` 用 `material/theme/2025` 从种子色 `#14685A` 生成明暗两套角色，`applyScheme` 把它们写成 `--mtrl-sys-color-*`。换主题只改一个种子色。
 - **样式表里没有一个写死的十六进制颜色**，全部 `var(--mtrl-sys-color-*)`。所以深色模式、高对比度、换主题都是免费拿到的。
+
+**接入时要引三样，少一样控件就是裸 HTML：**
+
+```ts
+import "material/styles";          // token、reset、字号阶梯
+import "material/elements/css";    // 每个组件自己的样式表，元素会 adopt 进 shadow root
+defineTextField(); defineButton(); // 注册成 <m-text-field> <m-button>
+```
+
+最容易踩的坑是只做前两行的第二行：`material/styles` 是给 light DOM 用的，组件在 shadow root 里，拿不到它 —— 不引 `material/elements/css` 的话按钮会渲染成一串没有样式的文字。
+
+- **图标**：组件的 `icon` 属性收的是 SVG 标记而不是名字。所以图标写成 `data-icon-name`，渲染后由 `fillIcons()` 换成标记。
+- **复选框**：组件默认 48px 触摸目标。这是鼠标应用，用 `::part(checkbox)` 收到 20px 让整行读起来是一行文字。
 - **动画**：`--md-duration-fast` / `--md-duration` / `--md-duration-slow` 三档，配一条缓动族。任务行的进出场由 keyed diff 驱动 —— 列表按 id 复用 DOM 节点，行不会因为一次重渲染闪一下。
 
 > 注意：`material/styles/timepicker` 之类的组件样式没有引入。应用自己的控件（输入框、任务行）是按 M3 的规格手写的，因为窗口是一个桌面外壳，套现成组件反而要跟布局打架。

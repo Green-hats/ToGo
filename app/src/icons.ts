@@ -15,7 +15,7 @@ export type IconName =
   | "error"
   | "inbox";
 
-const PATHS: Record<IconName, string> = {
+export const ICON_PATHS: Record<IconName, string> = {
   list: "M22 7h-9v2h9V7zm0 8h-9v2h9v-2zM5.54 11 2 7.46l1.41-1.41 2.12 2.12 4.24-4.24 1.41 1.41L5.54 11zm0 8L2 15.46l1.41-1.41 2.12 2.12 4.24-4.24 1.41 1.41L5.54 19z",
   board:
     "M4 5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5zm8 0a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2a2 2 0 0 1-2-2V5zm8 0h2v6h-2a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z",
@@ -39,14 +39,31 @@ const PATHS: Record<IconName, string> = {
 };
 
 export function icon(name: IconName, size = 24): string {
-  const path = PATHS[name];
+  const path = ICON_PATHS[name];
   return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" aria-hidden="true" focusable="false"><path fill="currentColor" d="${path}"/></svg>`;
 }
 
+/** iconMarkup is the bare SVG, for components that take their icon as markup. */
+export function iconMarkup(name: IconName): string {
+  return icon(name, 24).replace(' width="24" height="24"', "");
+}
+
+/**
+ * fillIcons draws the chrome icons, and hands the library's components theirs.
+ *
+ * A component takes its icon as markup in the `icon` attribute, not as a name,
+ * so the elements carry `data-icon-name` and the markup is put in place here,
+ * after they are rendered.
+ */
 export function fillIcons(root: ParentNode = document) {
   for (const el of root.querySelectorAll<HTMLElement>("[data-icon]")) {
     const name = el.dataset.icon as IconName | undefined;
-    if (!name || !(name in PATHS)) continue;
+    if (!name || !(name in ICON_PATHS)) continue;
     el.innerHTML = icon(name, Number(el.dataset.iconSize ?? 24));
+  }
+  for (const el of root.querySelectorAll<HTMLElement>("[data-icon-name]")) {
+    const name = el.dataset.iconName as IconName | undefined;
+    if (!name || !(name in ICON_PATHS)) continue;
+    el.setAttribute("icon", iconMarkup(name));
   }
 }

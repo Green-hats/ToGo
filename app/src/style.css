@@ -128,23 +128,19 @@ body[data-screen="home"] .boot { display: none; }
   margin-top: 4px;
 }
 
-/* ---- Fields and buttons ---- */
-
+/* ---- Fields the draft editor still draws itself ---- */
 .field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-
 .field__label {
   font-size: 0.75rem;
   font-weight: 500;
   color: var(--mtrl-sys-color-on-surface-variant);
 }
-
 .field__help, .due-preview {
   margin: 0;
   font-size: 0.75rem;
   line-height: 1.5;
   color: var(--mtrl-sys-color-on-surface-variant);
 }
-
 .field input,
 .field textarea,
 .field select,
@@ -159,9 +155,7 @@ body[data-screen="home"] .boot { display: none; }
   background: transparent;
   color: var(--mtrl-sys-color-on-surface);
 }
-
 .field textarea, .draft textarea { resize: vertical; min-height: 48px; }
-
 .field input::placeholder,
 .field textarea::placeholder,
 .draft input::placeholder,
@@ -170,7 +164,6 @@ body[data-screen="home"] .boot { display: none; }
   font-style: italic;
   opacity: 0.85;
 }
-
 .field input:focus,
 .field textarea:focus,
 .field select:focus,
@@ -182,87 +175,69 @@ body[data-screen="home"] .boot { display: none; }
   border-width: 2px;
   padding: 11px 13px;
 }
-
+/* A grid item's automatic minimum size keeps an input from shrinking below its
+   intrinsic width, which pushes the dialog sideways. */
 .field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.field-row > * { min-width: 0; }
 
+/* The selects the editor still draws are compact choices, not fields. */
+.edit__select {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.8125rem;
+  color: var(--mtrl-sys-color-on-surface-variant);
+}
+
+.edit__select select {
+  min-height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--mtrl-sys-color-outline-variant);
+  border-radius: var(--mtrl-sys-shape-corner-extra-small);
+  background: transparent;
+  color: var(--mtrl-sys-color-on-surface);
+  font: inherit;
+}
 .form-error {
   margin: 0;
   color: var(--mtrl-sys-color-error);
   font-size: 0.875rem;
 }
 
-.btn {
-  position: relative;
-  isolation: isolate;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 40px;
-  padding: 0 24px;
-  border: none;
-  border-radius: var(--mtrl-sys-shape-corner-full);
-  background: transparent;
-  cursor: pointer;
-  font-size: 0.875rem;
-  font-weight: 500;
-  white-space: nowrap;
+/* ---- The library's components, placed in this shell ---- */
+
+/* The groups are laid out here; the components keep their own metrics,
+   ripples, state layers and motion. */
+m-text-field { display: block; width: 100%; }
+
+.composer__form m-text-field {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
-.btn::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  background: currentColor;
-  opacity: 0;
-  z-index: -1;
-  transition: opacity var(--md-duration) var(--md-easing);
+.composer__mic { flex: 0 0 auto; }
+.composer__form m-button { flex: 0 0 auto; }
+
+.gate__field { display: block; }
+
+/* The row is the app's: a check, the text, and what can be done to it. */
+/* The component's touch target is 48 square for fingers. A pointer does not
+   need it, and the row is a line of text: the check lines up with the first
+   line of the title, and its target is the size it draws. */
+.task__check {
+  display: inline-block;
+  width: 20px;
+  height: 20px;
+  margin-top: 2px;
 }
 
-.btn:hover::before { opacity: 0.08; }
-.btn:focus-visible::before { opacity: 0.1; }
-.btn:active::before { opacity: 0.12; }
-
-.btn--filled {
-  background: var(--mtrl-sys-color-primary);
-  color: var(--mtrl-sys-color-on-primary);
+.task__check::part(checkbox) {
+  width: 20px;
+  height: 20px;
+  min-height: 20px;
 }
 
-.btn--text { color: var(--mtrl-sys-color-primary); padding: 0 12px; }
-
-.btn:disabled { opacity: 0.38; cursor: default; }
-.btn:disabled::before { display: none; }
-
-.icon-btn {
-  position: relative;
-  isolation: isolate;
-  width: 40px;
-  height: 40px;
-  display: inline-grid;
-  place-items: center;
-  border: none;
-  border-radius: var(--mtrl-sys-shape-corner-full);
-  background: transparent;
-  color: var(--mtrl-sys-color-on-surface-variant);
-  cursor: pointer;
-  flex: 0 0 auto;
-}
-
-.icon-btn::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  background: currentColor;
-  opacity: 0;
-}
-.icon-btn:hover::before { opacity: 0.08; }
-.icon-btn:focus-visible::before { opacity: 0.1; }
-.icon-btn[aria-pressed="true"] {
-  background: var(--mtrl-sys-color-error-container);
-  color: var(--mtrl-sys-color-on-error-container);
-}
-.icon-btn:disabled { opacity: 0.38; cursor: default; }
+.task__actions m-icon-button { flex: 0 0 auto; }
 
 /* ---- Home ---- */
 
@@ -362,22 +337,21 @@ body[data-screen="home"] .boot { display: none; }
   scrollbar-gutter: stable;
 }
 
-.composer {
-  margin-bottom: 4px;
-  background: var(--mtrl-sys-color-surface-container-low);
-  border-radius: var(--mtrl-sys-shape-corner-large);
-  padding: 6px 6px 6px 16px;
-  transition:
-    background var(--md-duration) var(--md-easing),
-    box-shadow var(--md-duration) var(--md-easing);
+.composer { margin-bottom: 4px; }
+
+.composer__form {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
 }
 
-.composer:focus-within {
-  background: var(--mtrl-sys-color-surface-container);
-  box-shadow: var(--md-elevation-1);
+/* The field is 56 tall; the buttons beside it line up with its body. */
+.composer__form m-button,
+.composer__mic {
+  margin-top: 8px;
 }
 
-.composer__form, .record {
+.record {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -397,12 +371,6 @@ body[data-screen="home"] .boot { display: none; }
 .composer__input:focus { outline: none; }
 
 /* A ring, not a border: the composer keeps its size when the focus moves in. */
-.composer:focus-within {
-  box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--mtrl-sys-color-primary) 55%, transparent),
-    var(--md-elevation-1);
-}
-
 .composer .btn:focus-visible,
 .composer .icon-btn:focus-visible { outline-offset: -2px; }
 
@@ -572,65 +540,6 @@ body[data-screen="home"] .boot { display: none; }
 @keyframes task-out {
   to { opacity: 0; transform: translateX(16px) scale(0.97); }
 }
-
-.task__check {
-  appearance: none;
-  width: 18px;
-  height: 18px;
-  margin: 2px 0 0 8px;
-  border: 2px solid var(--mtrl-sys-color-on-surface-variant);
-  border-radius: 2px;
-  background: transparent;
-  display: grid;
-  place-items: center;
-  cursor: pointer;
-  transition:
-    background var(--md-duration-fast) var(--md-easing),
-    border-color var(--md-duration-fast) var(--md-easing),
-    transform var(--md-duration-fast) var(--md-easing-spring);
-}
-
-.task__check:hover { border-color: var(--mtrl-sys-color-primary); }
-.task__check:active { transform: scale(0.88); }
-
-/* The check mark draws itself instead of appearing whole. */
-.task__check::after {
-  content: "";
-  width: 4px;
-  height: 8px;
-  border: solid var(--mtrl-sys-color-on-primary);
-  border-width: 0 2px 2px 0;
-  transform: rotate(45deg) translate(-1px, -1px) scale(0);
-  opacity: 0;
-  transition:
-    transform var(--md-duration) var(--md-easing-spring),
-    opacity var(--md-duration-fast) var(--md-easing);
-}
-
-.task__check:checked::after { transform: rotate(45deg) translate(-1px, -1px) scale(1); opacity: 1; }
-
-.task__check:checked { animation: check-pop var(--md-duration) var(--md-easing-spring); }
-
-@keyframes check-pop {
-  40% { transform: scale(1.18); }
-  to { transform: scale(1); }
-}
-
-.task__check:checked {
-  background: var(--mtrl-sys-color-primary);
-  border-color: var(--mtrl-sys-color-primary);
-}
-
-.task__check:checked::after {
-  content: "";
-  width: 4px;
-  height: 8px;
-  border: solid var(--mtrl-sys-color-on-primary);
-  border-width: 0 2px 2px 0;
-  transform: rotate(45deg) translate(-1px, -1px);
-}
-
-.task__check:focus-visible { outline: 2px solid var(--mtrl-sys-color-on-surface); outline-offset: 2px; }
 
 .task__title {
   font-size: 0.9375rem;
@@ -869,44 +778,6 @@ body[data-screen="home"] .boot { display: none; }
     border-radius: 0;
   }
   .dialog__sheet { max-height: 100%; }
-}
-
-/* ---- Snackbar ---- */
-
-.snackbar {
-  position: fixed;
-  left: 24px;
-  bottom: calc(var(--footbar-height) + 16px);
-  z-index: 30;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  max-width: min(480px, calc(100vw - 32px));
-  min-height: 48px;
-  padding: 0 8px 0 16px;
-  border-radius: var(--mtrl-sys-shape-corner-extra-small);
-  background: var(--mtrl-sys-color-inverse-surface);
-  color: var(--mtrl-sys-color-inverse-on-surface);
-  box-shadow: var(--md-elevation-2);
-  font-size: 0.875rem;
-  animation: snack-in var(--md-duration) var(--md-easing-emphasized);
-}
-
-@keyframes snack-in {
-  from { opacity: 0; transform: translateY(12px); }
-  to { opacity: 1; transform: none; }
-}
-
-.snackbar__action {
-  border: none;
-  background: transparent;
-  color: var(--mtrl-sys-color-inverse-primary);
-  font: inherit;
-  font-weight: 500;
-  height: 40px;
-  padding: 0 12px;
-  border-radius: var(--mtrl-sys-shape-corner-full);
-  cursor: pointer;
 }
 
 @media (max-width: 600px) {

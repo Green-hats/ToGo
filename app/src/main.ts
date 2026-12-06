@@ -3,11 +3,9 @@
 // Memories still travel with a confirmed draft into the local store, and from
 // there into sync. Nothing on this page names them.
 
-// Material Design 3: the base declares the --mtrl-* tokens and the reset, the
-// typography sheet adds the type scale, and style.css comes last so the app's
-// own rules win over the framework's.
-import "material/styles/base";
-import "material/styles/typography";
+// Material Design 3 first: md3.ts registers the stylesheet, the web components
+// and the icons, and style.css comes last so the app's own layout wins.
+import "./md3";
 import "./style.css";
 
 import { Channel } from "mygo-runtime";
@@ -291,15 +289,16 @@ function taskHTML(task: TaskView): string {
 
   return `
     <article class="task" role="listitem" data-id="${escapeHTML(task.id)}" data-done="${done}">
-      <input class="task__check" type="checkbox" ${done ? "checked" : ""} aria-label="${done ? "标为未完成" : "完成"}：${escapeHTML(task.title)}" />
+      <m-checkbox class="task__check" slot="check" ${done ? "checked" : ""}
+        aria-label="${done ? "标为未完成" : "完成"}：${escapeHTML(task.title)}"></m-checkbox>
       <div class="task__body">
         <div class="task__title">${escapeHTML(task.title)}</div>
         ${task.notes ? `<div class="task__notes">${escapeHTML(task.notes)}</div>` : ""}
         ${badges.length ? `<div class="task__meta">${badges.join("")}</div>` : ""}
       </div>
       <div class="task__actions">
-        <button type="button" class="icon-btn" data-action="edit" aria-label="编辑">${icon("edit", 20)}</button>
-        <button type="button" class="icon-btn" data-action="delete" aria-label="删除">${icon("delete", 20)}</button>
+        <m-icon-button data-action="edit" variant="standard" data-icon-name="edit" aria-label="编辑"></m-icon-button>
+        <m-icon-button data-action="delete" variant="standard" data-icon-name="delete" aria-label="删除"></m-icon-button>
       </div>
     </article>`;
 }
@@ -359,7 +358,7 @@ function renderTasks() {
   renderCount();
   if (state.phase === "error") {
     panel.hidden = false;
-    panel.innerHTML = `<h2>没有读出来</h2><p>${escapeHTML(state.listError)}</p><button type="button" class="btn btn--filled" id="retry-tasks">重试</button>`;
+    panel.innerHTML = `<h2>没有读出来</h2><p>${escapeHTML(state.listError)}</p><m-button type="button" variant="filled" id="retry-tasks" label="重试"></m-button>`;
     list.replaceChildren();
     return;
   }
@@ -452,6 +451,8 @@ function renderTasks() {
     // A row whose animation never runs, as with reduced motion, still goes.
     window.setTimeout(drop, 400);
   }
+
+  fillIcons(list);
 
   // Then the nodes this render wants, in order. A node already sitting in the
   // right place is left alone, so rows keep their identity, their focus and
@@ -626,8 +627,8 @@ function renderDrafts(reply: string) {
     ${spoken ? `<p class="reply">${escapeHTML(spoken)}</p>` : ""}
     <div id="draft-items"></div>
     <div class="drafts__actions">
-      <button type="button" class="btn btn--text" id="draft-discard">放弃</button>
-      <button type="button" class="btn btn--filled" id="draft-accept">${draftCards.length > 1 ? "全部添加" : "添加"}</button>
+      <m-button type="button" variant="text" id="draft-discard" label="放弃"></m-button>
+      <m-button type="button" variant="filled" id="draft-accept" label="${draftCards.length > 1 ? "全部添加" : "添加"}"></m-button>
     </div>`;
 
   const items = $("#draft-items");
@@ -869,22 +870,18 @@ async function submitComposer() {
 
 // ---- Snackbar ----
 
-let snackTimer = 0;
 let snackAction: (() => void) | null = null;
 
+/** The snackbar is the library's: it animates itself in and out, and reports
+ * its action and its dismissal as events. */
 function snackbar(message: string, action?: { label: string; run: () => void | Promise<void> }, ms = 4000) {
-  $("#snackbar-text").textContent = message;
-  const button = $("#snackbar-action") as HTMLButtonElement;
-  button.hidden = !action;
-  if (action) button.textContent = action.label;
+  const bar = $("#snackbar") as HTMLElement & { show(): void };
   snackAction = action ? () => void action.run() : null;
-  const bar = $("#snackbar");
-  bar.hidden = false;
-  window.clearTimeout(snackTimer);
-  snackTimer = window.setTimeout(() => {
-    bar.hidden = true;
-    snackAction = null;
-  }, ms);
+  bar.setAttribute("message", message);
+  if (action) bar.setAttribute("action", action.label);
+  else bar.removeAttribute("action");
+  bar.setAttribute("duration", String(Math.max(1, Math.round(ms / 1000))));
+  bar.show();
 }
 
 // ---- Wiring ----
@@ -961,11 +958,13 @@ function wire() {
     if (!(event.target as HTMLElement).closest(".account")) setMenu(false);
   });
 
-  $("#snackbar-action").addEventListener("click", () => {
+  $("#snackbar").addEventListener("action", () => {
     const run = snackAction;
     snackAction = null;
-    $("#snackbar").hidden = true;
-    if (run) run();
+    void run?.();
+  });
+  $("#snackbar").addEventListener("close", () => {
+    snackAction = null;
   });
 
   document.addEventListener("keydown", (event) => {
@@ -1088,6 +1087,7 @@ async function connectTelegram() {
 
 async function boot() {
   fillIcons();
+  fillIcons(document);
   watchSystemTheme();
   wire();
   $("#composer-hint").textContent = composerHint();
