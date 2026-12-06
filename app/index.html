@@ -10,80 +10,67 @@
 
     <main class="gate" id="gate">
       <form id="login-form" class="gate__card" autocomplete="on">
-        <h1 class="gate__title mtrl-headline-medium">ToGo</h1>
+        <h1 class="gate__title">ToGo</h1>
         <p class="gate__lead">登录你的服务器。</p>
 
-        <m-text-field
-          id="login-server"
-          class="gate__field"
-          variant="outlined"
-          label="服务器地址"
-          type="text"
-          autocomplete="off"
-          spellcheck="false"
-        ></m-text-field>
+        <label class="field">
+          <span class="field__label" id="login-server-label">服务器地址</span>
+          <input
+            id="login-server"
+            type="text"
+            inputmode="url"
+            spellcheck="false"
+            autocapitalize="off"
+            autocomplete="off"
+            aria-describedby="login-server-help"
+          />
+        </label>
         <p class="field__help" id="login-server-help">还没有填写。这里要你自己的服务器，不是示例。</p>
 
-        <m-text-field
-          id="login-email"
-          class="gate__field"
-          variant="outlined"
-          label="邮箱"
-          type="email"
-          autocomplete="username"
-        ></m-text-field>
-
-        <m-text-field
-          id="login-password"
-          class="gate__field"
-          variant="outlined"
-          label="密码"
-          type="password"
-          autocomplete="current-password"
-        ></m-text-field>
+        <label class="field">
+          <span class="field__label">邮箱</span>
+          <input id="login-email" type="email" autocomplete="username" />
+        </label>
+        <label class="field">
+          <span class="field__label">密码</span>
+          <input id="login-password" type="password" autocomplete="current-password" />
+        </label>
 
         <p class="form-error" id="login-error" role="alert" hidden></p>
 
         <div class="gate__actions">
-          <m-button type="submit" variant="filled" id="login-submit" label="登录"></m-button>
-          <m-button type="button" variant="text" id="login-register" label="注册"></m-button>
+          <button type="submit" class="btn btn--filled" id="login-submit">登录</button>
+          <button type="button" class="btn btn--text" id="login-register">注册</button>
         </div>
       </form>
     </main>
 
     <div class="shell" id="shell">
-      <m-top-app-bar class="topbar" id="titlebar" type="small" headline="ToGo">
-        <span slot="trailing" class="topbar__count" id="brand-count"></span>
-        <m-button
-          slot="trailing"
-          type="button"
-          class="topbar__sync"
-          id="sync-button"
-          variant="text"
-          label="已同步"
-          aria-label="同步"
-        ></m-button>
-      </m-top-app-bar>
+      <header class="topbar" id="titlebar">
+        <div class="topbar__lead">
+          <span class="brand">ToGo</span>
+          <span class="topbar__count" id="brand-count"></span>
+        </div>
+        <button type="button" class="sync" id="sync-button" aria-label="同步">
+          <span class="sync__dot" id="sync-dot" data-state="idle" aria-hidden="true"></span>
+          <span id="sync-label">已同步</span>
+        </button>
+      </header>
 
       <div class="column">
         <section class="composer" aria-label="添加任务">
           <form id="composer-form" class="composer__form" autocomplete="off">
-            <m-text-field
+            <input
               id="composer-input"
               class="composer__input"
-              variant="filled"
-              label="写一句，比如明天下午三点开会"
               type="text"
-            ></m-text-field>
-            <m-icon-button
-              id="mic-button"
-              class="composer__mic"
-              variant="standard"
-              aria-label="语音"
-              data-icon-name="mic"
-              disabled
-            ></m-icon-button>
-            <m-button type="submit" variant="filled" id="composer-submit" label="添加"></m-button>
+              aria-label="任务"
+              placeholder="写一句，比如明天下午三点开会"
+            />
+            <button type="button" class="icon-btn" id="mic-button" aria-label="语音" aria-pressed="false" disabled>
+              <span data-icon="mic" data-icon-size="22"></span>
+            </button>
+            <button type="submit" class="btn btn--filled" id="composer-submit">添加</button>
           </form>
 
           <div class="record" id="record-bar" hidden>
@@ -91,8 +78,8 @@
             <span id="record-time">0:00</span>
             <span class="levels" id="record-levels" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
             <span class="record__label" id="record-label">正在录音</span>
-            <m-button type="button" variant="text" id="record-cancel" label="取消"></m-button>
-            <m-button type="button" variant="filled" id="record-stop" label="完成"></m-button>
+            <button type="button" class="btn btn--text" id="record-cancel">取消</button>
+            <button type="button" class="btn btn--filled" id="record-stop">完成</button>
           </div>
 
           <div class="transcribe" id="transcribe-bar" hidden>
@@ -101,8 +88,8 @@
             </div>
             <p id="transcribe-label">正在处理…</p>
           </div>
-        </section>
 
+        </section>
         <p class="composer__hint" id="composer-hint"></p>
 
         <section class="drafts" id="drafts" hidden aria-live="polite" aria-label="确认任务"></section>
@@ -113,16 +100,17 @@
 
       <footer class="footbar">
         <div class="account">
-          <m-button
+          <button
             type="button"
             class="account__btn"
             id="account-button"
-            variant="outlined"
-            shape="round"
             aria-haspopup="menu"
             aria-expanded="false"
             aria-controls="account-menu"
-          ></m-button>
+          >
+            <span class="avatar" id="account-avatar" aria-hidden="true"></span>
+            <span class="account__email" id="account-email"></span>
+          </button>
           <div class="menu" id="account-menu" role="menu" hidden>
             <div class="menu__row">
               <button type="button" class="menu__item" id="telegram-connect" role="menuitem">连接 Telegram</button>
@@ -133,75 +121,48 @@
         </div>
       </footer>
 
-
     </div>
 
     <dialog id="edit" class="dialog" aria-labelledby="edit-title-label">
       <form id="edit-form" class="dialog__sheet">
         <header class="dialog__header">
-          <h2 id="edit-title-label" class="mtrl-title-large">编辑</h2>
-          <m-icon-button type="button" id="edit-close" data-icon-name="close" aria-label="关闭"></m-icon-button>
+          <h2 id="edit-title-label">编辑</h2>
+          <button type="button" class="icon-btn" id="edit-close" aria-label="关闭">
+            <span data-icon="close" data-icon-size="20"></span>
+          </button>
         </header>
         <div class="dialog__scroll">
-          <m-text-field id="edit-title" class="edit__field" variant="outlined" label="标题" type="text"></m-text-field>
-
-          <m-text-field
-            id="edit-notes"
-            class="edit__field"
-            variant="outlined"
-            label="备注"
-            type="text"
-          ></m-text-field>
-
+          <label class="field">
+            <span class="field__label">标题</span>
+            <input id="edit-title" type="text" />
+          </label>
+          <label class="field">
+            <span class="field__label">备注</span>
+            <textarea id="edit-notes" rows="2"></textarea>
+          </label>
           <div class="field-row">
-            <m-text-field
-              id="edit-date"
-              class="edit__field"
-              variant="outlined"
-              label="日期"
-              type="text"
-              placeholder="年-月-日"
-              inputmode="numeric"
-              autocomplete="off"
-            ></m-text-field>
-            <m-text-field
-              id="edit-time"
-              class="edit__field"
-              variant="outlined"
-              label="时间"
-              type="text"
-              placeholder="时:分"
-              inputmode="numeric"
-              autocomplete="off"
-            ></m-text-field>
+            <label class="field">
+              <span class="field__label">日期</span>
+              <input id="edit-date" type="text" inputmode="numeric" placeholder="年-月-日" autocomplete="off" spellcheck="false" />
+            </label>
+            <label class="field">
+              <span class="field__label">时间</span>
+              <input id="edit-time" type="text" inputmode="numeric" placeholder="时:分" maxlength="5" autocomplete="off" spellcheck="false" />
+            </label>
           </div>
           <p class="due-preview" id="edit-preview"></p>
-
           <div class="field-row">
-            <m-text-field
-              id="edit-remind-date"
-              class="edit__field"
-              variant="outlined"
-              label="提醒日期"
-              type="text"
-              placeholder="年-月-日"
-              inputmode="numeric"
-              autocomplete="off"
-            ></m-text-field>
-            <m-text-field
-              id="edit-remind-time"
-              class="edit__field"
-              variant="outlined"
-              label="提醒时间"
-              type="text"
-              placeholder="时:分"
-              inputmode="numeric"
-              autocomplete="off"
-            ></m-text-field>
+            <label class="field">
+              <span class="field__label">提醒日期</span>
+              <input id="edit-remind-date" type="text" inputmode="numeric" placeholder="年-月-日" autocomplete="off" spellcheck="false" />
+            </label>
+            <label class="field">
+              <span class="field__label">提醒时间</span>
+              <input id="edit-remind-time" type="text" inputmode="numeric" placeholder="时:分" maxlength="5" autocomplete="off" spellcheck="false" />
+            </label>
           </div>
           <p class="due-preview" id="edit-remind-preview"></p>
-
-          <label class="edit__select">
+          <label class="field">
             <span class="field__label">重复</span>
             <select id="edit-repeat">
               <option value="">不重复</option>
@@ -209,8 +170,7 @@
               <option value="weekly">每周</option>
             </select>
           </label>
-
-          <label class="edit__select">
+          <label class="field">
             <span class="field__label">优先级</span>
             <select id="edit-priority">
               <option value="0">无</option>
@@ -219,20 +179,28 @@
               <option value="3">高</option>
             </select>
           </label>
-
           <div class="field-row">
-            <m-text-field id="edit-list" class="edit__field" variant="outlined" label="清单" type="text" autocomplete="off"></m-text-field>
-            <m-text-field id="edit-tags" class="edit__field" variant="outlined" label="标签" type="text" autocomplete="off"></m-text-field>
+            <label class="field">
+              <span class="field__label">清单</span>
+              <input id="edit-list" type="text" autocomplete="off" />
+            </label>
+            <label class="field">
+              <span class="field__label">标签</span>
+              <input id="edit-tags" type="text" autocomplete="off" />
+            </label>
           </div>
         </div>
         <footer class="dialog__actions">
-          <m-button type="button" variant="text" id="edit-cancel" label="取消"></m-button>
-          <m-button type="submit" variant="filled" id="edit-save" label="保存"></m-button>
+          <button type="button" class="btn btn--text" id="edit-cancel">取消</button>
+          <button type="submit" class="btn btn--filled" id="edit-save">保存</button>
         </footer>
       </form>
     </dialog>
 
-    <m-snackbar id="snackbar" dismissible position="start"></m-snackbar>
+    <div class="snackbar" id="snackbar" role="status" aria-live="polite" hidden>
+      <span id="snackbar-text"></span>
+      <button type="button" class="snackbar__action" id="snackbar-action" hidden>撤销</button>
+    </div>
 
     <script type="module" src="./src/main.ts"></script>
   </body>

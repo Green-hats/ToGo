@@ -336,7 +336,7 @@ createdAt / updatedAt / deletedAt
 
 ## 界面
 
-配色、形状、状态层和字号一律走 Material Design 3 的官方 token，由 [md3.io](https://md3.io/) 的 `material` 包提供：
+配色、形状、状态层和字号走 Material Design 3 的官方 token（[md3.io](https://md3.io/) 的 `material` 包），**控件自己画**。
 
 ```ts
 import "material/styles/base";       // M3 的 45 个颜色角色、形状、状态层、reset
@@ -344,31 +344,12 @@ import "material/styles/typography"; // 字号阶梯
 import "./style.css";                // 应用自己的规则，放最后
 ```
 
-- **控件是 md3.io 的 web components，不是手写的**：`<m-text-field>`、`<m-button>`、`<m-checkbox>`、`<m-icon-button>`、`<m-snackbar>`。涟漪、状态层、动效都是库的默认行为。
 - **颜色**：`app/src/theme.ts` 用 `material/theme/2025` 从种子色 `#14685A` 生成明暗两套角色，`applyScheme` 把它们写成 `--mtrl-sys-color-*`。换主题只改一个种子色。
-- **样式表里没有一个写死的十六进制颜色**，全部 `var(--mtrl-sys-color-*)`。所以深色模式、高对比度、换主题都是免费拿到的。
+- **样式表里没有一个写死的十六进制颜色**，全部 `var(--mtrl-sys-color-*)`。深色模式、高对比度、换主题都是白拿的。
+- **控件是手写的**，因为这是桌面应用：M3 的组件按移动端规格给 48px 触摸目标，把行距撑得很松。手写能控制密度。代价是涟漪、聚焦态、可访问性都要自己维护。
+- **动画**：`--md-duration-fast` / `--md-duration` / `--md-duration-slow` 三档，配一条缓动族。任务行的进出场由 keyed diff 驱动 —— 列表按 id 复用 DOM 节点，行不会因为一次重渲染闪一下。
 
-**接入方式按官方指南来**（`/develop/stylesheets` 与 `/develop/web-components`）：
-
-```ts
-// 一个页面只选一个 base。元素页面用 base-elements：它在有序的 mtrl.* cascade
-// layer 里，所以应用自己的无 layer 样式能压过它，跟它不打架。
-import "material/styles/base-elements";
-import "material/styles/typography";      // 字号阶梯，排在 base 之后
-
-// 每个组件引自己的样式表 + 自己的注册函数。少了这一行，组件会渲染成一串
-// 没有样式的 HTML —— define* 也会警告并告诉你缺哪个 import。
-import "material/elements/css/button";
-import { defineButton } from "material/elements";
-defineButton();
-```
-
-几个容易踩的点：
-
-- **不要用 `material/styles`**。那是给 factory（JS 里手动建 DOM）用的，而且**不在 layer 里**，选择器和顺序说了算，应用样式会被它盖住。
-- **组件在 shadow root 里**，页面 CSS 进不去，也不暴露 `::part`。样式的入口是自定义属性（`--mtrl-*`）。
-- **宿主是你布局的盒子**。`m-top-app-bar` 的内部是绝对定位的，宿主高度得自己给（这里给 64，和 Go 里窗口的 `TitleBarHeight` 对齐）；文字输入框会占满你给它的宽度。
-- **图标是标记不是名字**。元素的 `icon` 属性会被当成 HTML 读，所以模板写 `data-icon-name`，渲染后由 `fillIcons()` 换成 SVG。
+> 试过换成 md3.io 的 web components（`m-text-field`、`m-button`、`m-top-app-bar`），行为是白送的，但密度和输入框的观感不如手写版，所以退回来了。历史里留着那几个 commit，想换回去随时可以。
 
 ## 参考
 

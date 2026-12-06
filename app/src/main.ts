@@ -3,9 +3,11 @@
 // Memories still travel with a confirmed draft into the local store, and from
 // there into sync. Nothing on this page names them.
 
-// Material Design 3 first: md3.ts registers the stylesheet, the web components
-// and the icons, and style.css comes last so the app's own layout wins.
-import "./md3";
+// Material Design 3: the base declares the --mtrl-* tokens and the reset, the
+// typography sheet adds the type scale, and style.css comes last so the app's
+// own rules win over the framework's.
+import "material/styles/base";
+import "material/styles/typography";
 import "./style.css";
 
 import { Channel } from "mygo-runtime";
@@ -171,22 +173,12 @@ async function enterHome() {
   ($("#composer-input") as HTMLInputElement).focus();
 }
 
-/** The avatar is a disc with the account's initial, drawn as the button's icon. */
-function avatarMarkup(email: string): string {
-  const letter = (email.trim().charAt(0) || "?").toUpperCase().replace(/[<>&"]/g, "");
-  return `<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false">
-    <circle cx="12" cy="12" r="12" fill="var(--mtrl-sys-color-primary-container)"/>
-    <text x="12" y="16" text-anchor="middle" font-size="11" font-weight="600"
-      fill="var(--mtrl-sys-color-on-primary-container)">${letter}</text>
-  </svg>`;
-}
-
 function renderAccount() {
   const email = state.auth.email ?? "";
-  const button = $("#account-button");
-  button.setAttribute("label", email);
-  button.setAttribute("icon", avatarMarkup(email));
-  button.setAttribute("aria-label", email === "" ? "账号" : "账号 " + email);
+  $("#account-email").textContent = email;
+  const letter = email.trim().charAt(0);
+  $("#account-avatar").textContent = letter === "" ? "?" : letter.toUpperCase();
+  $("#account-button").setAttribute("aria-label", email === "" ? "账号" : "账号 " + email);
 }
 
 function setMenu(open: boolean) {
@@ -230,27 +222,12 @@ function renderCount() {
 
 function renderSync() {
   const status = state.syncState || state.auth.status || "idle";
+  $("#sync-dot").dataset.state = status;
   const text =
     status === "syncing" ? "同步中" : status === "offline" ? "离线" : status === "error" ? "同步出错" : state.auth.pending > 0 ? "待同步" : "已同步";
-  const button = $("#sync-button");
-  button.setAttribute("label", text);
-  button.setAttribute("icon", SYNC_DOT[status] ?? SYNC_DOT.idle ?? "");
-  button.setAttribute("aria-label", text === "已同步" ? "已同步，点此再同步一次" : text);
+  $("#sync-label").textContent = text;
+  $("#sync-button").setAttribute("aria-label", text === "已同步" ? "已同步，点此再同步一次" : text);
 }
-
-/** The sync state as a dot, drawn as the button's leading icon. */
-const SYNC_DOT: Record<string, string> = Object.fromEntries(
-  [
-    ["idle", "var(--mtrl-sys-color-primary)"],
-    ["syncing", "var(--mtrl-sys-color-primary)"],
-    ["error", "var(--mtrl-sys-color-error)"],
-    ["offline", "var(--mtrl-sys-color-tertiary)"],
-  ].map(([name, color]) => [
-    name,
-    `<svg viewBox="0 0 24 24" width="10" height="10" aria-hidden="true" focusable="false">
-      <circle cx="12" cy="12" r="10" fill="${color}"/></svg>`,
-  ]),
-);
 
 async function doSync() {
   try {
@@ -314,16 +291,15 @@ function taskHTML(task: TaskView): string {
 
   return `
     <article class="task" role="listitem" data-id="${escapeHTML(task.id)}" data-done="${done}">
-      <m-checkbox class="task__check" slot="check" ${done ? "checked" : ""}
-        aria-label="${done ? "标为未完成" : "完成"}：${escapeHTML(task.title)}"></m-checkbox>
+      <input class="task__check" type="checkbox" ${done ? "checked" : ""} aria-label="${done ? "标为未完成" : "完成"}：${escapeHTML(task.title)}" />
       <div class="task__body">
         <div class="task__title">${escapeHTML(task.title)}</div>
         ${task.notes ? `<div class="task__notes">${escapeHTML(task.notes)}</div>` : ""}
         ${badges.length ? `<div class="task__meta">${badges.join("")}</div>` : ""}
       </div>
       <div class="task__actions">
-        <m-icon-button data-action="edit" variant="standard" data-icon-name="edit" aria-label="编辑"></m-icon-button>
-        <m-icon-button data-action="delete" variant="standard" data-icon-name="delete" aria-label="删除"></m-icon-button>
+        <button type="button" class="icon-btn" data-action="edit" aria-label="编辑">${icon("edit", 20)}</button>
+        <button type="button" class="icon-btn" data-action="delete" aria-label="删除">${icon("delete", 20)}</button>
       </div>
     </article>`;
 }
@@ -383,7 +359,7 @@ function renderTasks() {
   renderCount();
   if (state.phase === "error") {
     panel.hidden = false;
-    panel.innerHTML = `<h2>没有读出来</h2><p>${escapeHTML(state.listError)}</p><m-button type="button" variant="filled" id="retry-tasks" label="重试"></m-button>`;
+    panel.innerHTML = `<h2>没有读出来</h2><p>${escapeHTML(state.listError)}</p><button type="button" class="btn btn--filled" id="retry-tasks">重试</button>`;
     list.replaceChildren();
     return;
   }
@@ -476,8 +452,6 @@ function renderTasks() {
     // A row whose animation never runs, as with reduced motion, still goes.
     window.setTimeout(drop, 400);
   }
-
-  fillIcons(list);
 
   // Then the nodes this render wants, in order. A node already sitting in the
   // right place is left alone, so rows keep their identity, their focus and
@@ -652,8 +626,8 @@ function renderDrafts(reply: string) {
     ${spoken ? `<p class="reply">${escapeHTML(spoken)}</p>` : ""}
     <div id="draft-items"></div>
     <div class="drafts__actions">
-      <m-button type="button" variant="text" id="draft-discard" label="放弃"></m-button>
-      <m-button type="button" variant="filled" id="draft-accept" label="${draftCards.length > 1 ? "全部添加" : "添加"}"></m-button>
+      <button type="button" class="btn btn--text" id="draft-discard">放弃</button>
+      <button type="button" class="btn btn--filled" id="draft-accept">${draftCards.length > 1 ? "全部添加" : "添加"}</button>
     </div>`;
 
   const items = $("#draft-items");
@@ -895,18 +869,22 @@ async function submitComposer() {
 
 // ---- Snackbar ----
 
+let snackTimer = 0;
 let snackAction: (() => void) | null = null;
 
-/** The snackbar is the library's: it animates itself in and out, and reports
- * its action and its dismissal as events. */
 function snackbar(message: string, action?: { label: string; run: () => void | Promise<void> }, ms = 4000) {
-  const bar = $("#snackbar") as HTMLElement & { show(): void };
+  $("#snackbar-text").textContent = message;
+  const button = $("#snackbar-action") as HTMLButtonElement;
+  button.hidden = !action;
+  if (action) button.textContent = action.label;
   snackAction = action ? () => void action.run() : null;
-  bar.setAttribute("message", message);
-  if (action) bar.setAttribute("action", action.label);
-  else bar.removeAttribute("action");
-  bar.setAttribute("duration", String(Math.max(1, Math.round(ms / 1000))));
-  bar.show();
+  const bar = $("#snackbar");
+  bar.hidden = false;
+  window.clearTimeout(snackTimer);
+  snackTimer = window.setTimeout(() => {
+    bar.hidden = true;
+    snackAction = null;
+  }, ms);
 }
 
 // ---- Wiring ----
@@ -983,13 +961,11 @@ function wire() {
     if (!(event.target as HTMLElement).closest(".account")) setMenu(false);
   });
 
-  $("#snackbar").addEventListener("action", () => {
+  $("#snackbar-action").addEventListener("click", () => {
     const run = snackAction;
     snackAction = null;
-    void run?.();
-  });
-  $("#snackbar").addEventListener("close", () => {
-    snackAction = null;
+    $("#snackbar").hidden = true;
+    if (run) run();
   });
 
   document.addEventListener("keydown", (event) => {
@@ -1112,7 +1088,6 @@ async function connectTelegram() {
 
 async function boot() {
   fillIcons();
-  fillIcons(document);
   watchSystemTheme();
   wire();
   $("#composer-hint").textContent = composerHint();
