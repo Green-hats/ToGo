@@ -89,7 +89,7 @@ func openWindow() *mygo.Window {
 		MinWidth:        480,
 		MinHeight:       560,
 		TitleBarStyle:   mygo.TitleBarHidden,
-		TitleBarHeight:  64,
+		TitleBarHeight: 64,
 		BackgroundColor: "light-dark(#f6faf7, #0a0f0e)", // the page's surface
 		StateKey:        "main",                         // remembers size and place
 		URL:             "/",

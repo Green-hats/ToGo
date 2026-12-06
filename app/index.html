@@ -52,16 +52,18 @@
     </main>
 
     <div class="shell" id="shell">
-      <header class="topbar" id="titlebar">
-        <div class="topbar__lead">
-          <span class="brand mtrl-title-large">ToGo</span>
-          <span class="topbar__count" id="brand-count"></span>
-        </div>
-        <button type="button" class="sync" id="sync-button" aria-label="同步">
-          <span class="sync__dot" id="sync-dot" data-state="idle" aria-hidden="true"></span>
-          <span id="sync-label">已同步</span>
-        </button>
-      </header>
+      <m-top-app-bar class="topbar" id="titlebar" type="small" headline="ToGo">
+        <span slot="trailing" class="topbar__count" id="brand-count"></span>
+        <m-button
+          slot="trailing"
+          type="button"
+          class="topbar__sync"
+          id="sync-button"
+          variant="text"
+          label="已同步"
+          aria-label="同步"
+        ></m-button>
+      </m-top-app-bar>
 
       <div class="column">
         <section class="composer" aria-label="添加任务">
@@ -116,13 +118,11 @@
             class="account__btn"
             id="account-button"
             variant="outlined"
+            shape="round"
             aria-haspopup="menu"
             aria-expanded="false"
             aria-controls="account-menu"
-          >
-            <span slot="icon" class="avatar" id="account-avatar" aria-hidden="true"></span>
-            <span id="account-email"></span>
-          </m-button>
+          ></m-button>
           <div class="menu" id="account-menu" role="menu" hidden>
             <div class="menu__row">
               <button type="button" class="menu__item" id="telegram-connect" role="menuitem">连接 Telegram</button>
@@ -132,6 +132,7 @@
           </div>
         </div>
       </footer>
+
 
     </div>
 

@@ -171,12 +171,22 @@ async function enterHome() {
   ($("#composer-input") as HTMLInputElement).focus();
 }
 
+/** The avatar is a disc with the account's initial, drawn as the button's icon. */
+function avatarMarkup(email: string): string {
+  const letter = (email.trim().charAt(0) || "?").toUpperCase().replace(/[<>&"]/g, "");
+  return `<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false">
+    <circle cx="12" cy="12" r="12" fill="var(--mtrl-sys-color-primary-container)"/>
+    <text x="12" y="16" text-anchor="middle" font-size="11" font-weight="600"
+      fill="var(--mtrl-sys-color-on-primary-container)">${letter}</text>
+  </svg>`;
+}
+
 function renderAccount() {
   const email = state.auth.email ?? "";
-  $("#account-email").textContent = email;
-  const letter = email.trim().charAt(0);
-  $("#account-avatar").textContent = letter === "" ? "?" : letter.toUpperCase();
-  $("#account-button").setAttribute("aria-label", email === "" ? "账号" : "账号 " + email);
+  const button = $("#account-button");
+  button.setAttribute("label", email);
+  button.setAttribute("icon", avatarMarkup(email));
+  button.setAttribute("aria-label", email === "" ? "账号" : "账号 " + email);
 }
 
 function setMenu(open: boolean) {
@@ -220,12 +230,27 @@ function renderCount() {
 
 function renderSync() {
   const status = state.syncState || state.auth.status || "idle";
-  $("#sync-dot").dataset.state = status;
   const text =
     status === "syncing" ? "同步中" : status === "offline" ? "离线" : status === "error" ? "同步出错" : state.auth.pending > 0 ? "待同步" : "已同步";
-  $("#sync-label").textContent = text;
-  $("#sync-button").setAttribute("aria-label", text === "已同步" ? "已同步，点此再同步一次" : text);
+  const button = $("#sync-button");
+  button.setAttribute("label", text);
+  button.setAttribute("icon", SYNC_DOT[status] ?? SYNC_DOT.idle ?? "");
+  button.setAttribute("aria-label", text === "已同步" ? "已同步，点此再同步一次" : text);
 }
+
+/** The sync state as a dot, drawn as the button's leading icon. */
+const SYNC_DOT: Record<string, string> = Object.fromEntries(
+  [
+    ["idle", "var(--mtrl-sys-color-primary)"],
+    ["syncing", "var(--mtrl-sys-color-primary)"],
+    ["error", "var(--mtrl-sys-color-error)"],
+    ["offline", "var(--mtrl-sys-color-tertiary)"],
+  ].map(([name, color]) => [
+    name,
+    `<svg viewBox="0 0 24 24" width="10" height="10" aria-hidden="true" focusable="false">
+      <circle cx="12" cy="12" r="10" fill="${color}"/></svg>`,
+  ]),
+);
 
 async function doSync() {
   try {

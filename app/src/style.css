@@ -221,20 +221,12 @@ m-text-field { display: block; width: 100%; }
 .gate__field { display: block; }
 
 /* The row is the app's: a check, the text, and what can be done to it. */
-/* The component's touch target is 48 square for fingers. A pointer does not
-   need it, and the row is a line of text: the check lines up with the first
-   line of the title, and its target is the size it draws. */
+/* The component keeps its 48px target: the guide exposes custom properties,
+   not ::part, so the row is laid out around the check rather than shrinking
+   it. The check's own box is centred, which puts it on the title's first line. */
 .task__check {
-  display: inline-block;
-  width: 20px;
-  height: 20px;
-  margin-top: 2px;
-}
-
-.task__check::part(checkbox) {
-  width: 20px;
-  height: 20px;
-  min-height: 20px;
+  flex: 0 0 auto;
+  margin-top: -2px;
 }
 
 .task__actions m-icon-button { flex: 0 0 auto; }
@@ -248,83 +240,28 @@ m-text-field { display: block; width: 100%; }
   min-height: 0;
 }
 
+/* The title bar is the component's: this only places it in the window, under
+   the traffic lights, and keeps it draggable. */
+/* The component's bar is absolutely positioned inside its host, so the host is
+   the box that takes up the window's height: the guide's "the host is the box
+   you lay out". */
 .topbar {
   --app-region: drag;
-  height: var(--titlebar-height);
+  position: relative;
   flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 16px;
+  /* A small app bar is 64: the height the window's title bar is given in Go,
+     so the traffic lights sit centred in it. */
+  height: 64px;
   padding-left: var(--mygo-titlebar-inset-left, 80px);
-  padding-right: max(12px, var(--mygo-titlebar-inset-right, 12px));
-  user-select: none;
 }
 
-.topbar button { --app-region: no-drag; }
-
-.topbar__lead {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  min-width: 0;
-}
-
-/* The wordmark is chrome, not content: small enough that the list below it
-   reads as the page, tight enough to look set rather than typed. */
-.brand {
-  font-size: 0.9375rem;
-  font-weight: 600;
-  line-height: 1.2;
-  letter-spacing: 0.01em;
-  color: var(--mtrl-sys-color-on-surface);
-  white-space: nowrap;
-}
+.topbar m-button,
+.topbar__count { --app-region: no-drag; }
 
 .topbar__count {
-  font-size: 0.8125rem;
-  line-height: 1.2;
+  font: var(--mtrl-sys-type-body-medium, 400 14px/20px var(--mtrl-ref-typeface-plain));
   color: var(--mtrl-sys-color-on-surface-variant);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
-
-.topbar__count:empty { display: none; }
-
-.sync {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  height: 28px;
-  padding: 0 10px 0 8px;
-  border: none;
-  border-radius: var(--mtrl-sys-shape-corner-full);
-  background: transparent;
-  color: var(--mtrl-sys-color-on-surface-variant);
-  font-size: 0.75rem;
-  font-weight: 500;
-  line-height: 1;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background var(--md-duration-fast) var(--md-easing);
-}
-
-.sync:hover { background: color-mix(in srgb, var(--mtrl-sys-color-on-surface) 8%, transparent); }
-
-.sync__dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--mtrl-sys-color-primary);
-  transition: background var(--md-duration) var(--md-easing);
-}
-
-.sync__dot[data-state="syncing"] { animation: pulse 1s var(--md-easing) infinite; }
-.sync__dot[data-state="error"] { background: var(--mtrl-sys-color-error); }
-.sync__dot[data-state="offline"] { background: var(--mtrl-sys-color-tertiary); }
-
-@keyframes pulse { 50% { opacity: 0.35; } }
 
 .column {
   flex: 1 1 auto;
@@ -421,6 +358,8 @@ m-text-field { display: block; width: 100%; }
   background: var(--mtrl-sys-color-primary);
   animation: indeterminate 1.2s var(--md-easing) infinite;
 }
+@keyframes pulse { 50% { opacity: 0.35; } }
+
 @keyframes indeterminate {
   from { transform: translateX(-120%); }
   to { transform: translateX(320%); }

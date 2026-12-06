@@ -348,21 +348,27 @@ import "./style.css";                // 应用自己的规则，放最后
 - **颜色**：`app/src/theme.ts` 用 `material/theme/2025` 从种子色 `#14685A` 生成明暗两套角色，`applyScheme` 把它们写成 `--mtrl-sys-color-*`。换主题只改一个种子色。
 - **样式表里没有一个写死的十六进制颜色**，全部 `var(--mtrl-sys-color-*)`。所以深色模式、高对比度、换主题都是免费拿到的。
 
-**接入时要引三样，少一样控件就是裸 HTML：**
+**接入方式按官方指南来**（`/develop/stylesheets` 与 `/develop/web-components`）：
 
 ```ts
-import "material/styles";          // token、reset、字号阶梯
-import "material/elements/css";    // 每个组件自己的样式表，元素会 adopt 进 shadow root
-defineTextField(); defineButton(); // 注册成 <m-text-field> <m-button>
+// 一个页面只选一个 base。元素页面用 base-elements：它在有序的 mtrl.* cascade
+// layer 里，所以应用自己的无 layer 样式能压过它，跟它不打架。
+import "material/styles/base-elements";
+import "material/styles/typography";      // 字号阶梯，排在 base 之后
+
+// 每个组件引自己的样式表 + 自己的注册函数。少了这一行，组件会渲染成一串
+// 没有样式的 HTML —— define* 也会警告并告诉你缺哪个 import。
+import "material/elements/css/button";
+import { defineButton } from "material/elements";
+defineButton();
 ```
 
-最容易踩的坑是只做前两行的第二行：`material/styles` 是给 light DOM 用的，组件在 shadow root 里，拿不到它 —— 不引 `material/elements/css` 的话按钮会渲染成一串没有样式的文字。
+几个容易踩的点：
 
-- **图标**：组件的 `icon` 属性收的是 SVG 标记而不是名字。所以图标写成 `data-icon-name`，渲染后由 `fillIcons()` 换成标记。
-- **复选框**：组件默认 48px 触摸目标。这是鼠标应用，用 `::part(checkbox)` 收到 20px 让整行读起来是一行文字。
-- **动画**：`--md-duration-fast` / `--md-duration` / `--md-duration-slow` 三档，配一条缓动族。任务行的进出场由 keyed diff 驱动 —— 列表按 id 复用 DOM 节点，行不会因为一次重渲染闪一下。
-
-> 注意：`material/styles/timepicker` 之类的组件样式没有引入。应用自己的控件（输入框、任务行）是按 M3 的规格手写的，因为窗口是一个桌面外壳，套现成组件反而要跟布局打架。
+- **不要用 `material/styles`**。那是给 factory（JS 里手动建 DOM）用的，而且**不在 layer 里**，选择器和顺序说了算，应用样式会被它盖住。
+- **组件在 shadow root 里**，页面 CSS 进不去，也不暴露 `::part`。样式的入口是自定义属性（`--mtrl-*`）。
+- **宿主是你布局的盒子**。`m-top-app-bar` 的内部是绝对定位的，宿主高度得自己给（这里给 64，和 Go 里窗口的 `TitleBarHeight` 对齐）；文字输入框会占满你给它的宽度。
+- **图标是标记不是名字**。元素的 `icon` 属性会被当成 HTML 读，所以模板写 `data-icon-name`，渲染后由 `fillIcons()` 换成 SVG。
 
 ## 参考
 

@@ -1,18 +1,24 @@
-// Material Design 3 for the whole page: the stylesheet, the web components,
-// and the icons the components draw.
+// Material Design 3, set up the way the library's own guide does it.
 //
-// `material/styles` carries the tokens, the reset, the type scale and the
-// styles of components used in the light DOM. `material/elements/css` registers
-// each component's own stylesheet, which the element adopts into its shadow
-// root: without it the components render as bare HTML, which is why they look
-// unstyled if you only register them.
+// A page of web components takes one base, not the all-in-one sheet:
+// `material/styles/base-elements` carries the theme, the tokens, the reset and
+// the contrast modes, and unlike `material/styles` it sits in ordered cascade
+// layers, so the app's own unlayered CSS wins over it whatever its specificity.
+// The type scale is a second sheet, which the base's import order puts after it.
 //
-// The components are the library's, not the app's: their ripples, state
-// layers and motion are the defaults md3.io ships.
+// Each component then takes its own stylesheet and its own register call: the
+// element adopts that stylesheet into its shadow root, and a `define*` whose CSS
+// was not imported warns and names the missing import.
 
-import "material/styles";
-import "material/elements/css";
-import { setIcons } from "material";
+import "material/styles/base-elements";
+import "material/styles/typography";
+
+import "material/elements/css/button";
+import "material/elements/css/checkbox";
+import "material/elements/css/icon-button";
+import "material/elements/css/snackbar";
+import "material/elements/css/text-field";
+import "material/elements/css/top-app-bar";
 
 import {
   defineButton,
@@ -20,19 +26,16 @@ import {
   defineIconButton,
   defineSnackbar,
   defineTextField,
+  defineTopAppBar,
 } from "material/elements";
-
-import { ICON_PATHS } from "./icons";
 
 defineTextField();
 defineButton();
 defineCheckbox();
-defineSnackbar();
 defineIconButton();
+defineSnackbar();
+defineTopAppBar();
 
-/** Icons are given as full SVG markup, which the components render as is. */
-const icons: Record<string, string> = {};
-for (const [name, path] of Object.entries(ICON_PATHS)) {
-  icons[name] = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="${path}"/></svg>`;
-}
-setIcons(icons);
+// Icons are markup, not names: an element's `icon` is read as HTML at creation.
+// `icons.ts` owns the paths and hands each element its markup after it renders.
+export { fillIcons } from "./icons";
