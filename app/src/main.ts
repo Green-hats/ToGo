@@ -3,6 +3,13 @@
 // Memories still travel with a confirmed draft into the local store, and from
 // there into sync. Nothing on this page names them.
 
+// Material Design 3: the base declares the --mtrl-* tokens and the reset, the
+// typography sheet adds the type scale, and style.css comes last so the app's
+// own rules win over the framework's.
+import "material/styles/base";
+import "material/styles/typography";
+import "./style.css";
+
 import { Channel } from "mygo-runtime";
 import { fillIcons, icon } from "./icons";
 import { Recorder, toBase64 } from "./recorder";
@@ -282,13 +289,53 @@ function taskHTML(task: TaskView): string {
     </article>`;
 }
 
+/** A task's HTML signature: when it changes, the row is rewritten; when it
+ * does not, the row is left alone and never flickers. */
+function taskSignature(task: TaskView): string {
+  return [
+    task.title,
+    task.notes ?? "",
+    task.status,
+    task.priority,
+    task.dueLabel ?? "",
+    task.dueDay ?? "",
+    task.list ?? "",
+    (task.tags ?? []).join("\u001f"),
+    task.remindAt ?? "",
+    task.remindRepeat ?? "",
+  ].join("\u001e");
+}
+
+/** The rows already on screen, by task id. */
+function rowNodes(): Map<string, HTMLElement> {
+  const nodes = new Map<string, HTMLElement>();
+  for (const node of document.querySelectorAll<HTMLElement>("#list .task[data-id]")) {
+    nodes.set(node.dataset.id ?? "", node);
+  }
+  return nodes;
+}
+
+function makeRow(task: TaskView): HTMLElement {
+  const template = document.createElement("template");
+  template.innerHTML = taskHTML(task).trim();
+  return template.content.firstElementChild as HTMLElement;
+}
+
+/**
+ * Renders the list without throwing the old one away.
+ *
+ * The list used to be rebuilt with innerHTML on every change, which meant a
+ * task could not animate in or out: it was simply a different string. Rows are
+ * now kept by id, created when they appear, removed after their leave
+ * animation, and rewritten in place only when what they show changed.
+ */
 function renderTasks() {
   const panel = $("#async-state");
   const list = $("#list");
   if (state.phase === "loading") {
     panel.hidden = false;
     panel.innerHTML = `<p>正在加载任务</p>`;
-    list.innerHTML = "";
+    list.replaceChildren();
     list.setAttribute("aria-busy", "true");
     return;
   }
@@ -296,16 +343,20 @@ function renderTasks() {
   if (state.phase === "error") {
     panel.hidden = false;
     panel.innerHTML = `<h2>没有读出来</h2><p>${escapeHTML(state.listError)}</p><button type="button" class="btn btn--filled" id="retry-tasks">重试</button>`;
-    list.innerHTML = "";
+    list.replaceChildren();
     return;
   }
   if (state.tasks.length === 0) {
     panel.hidden = false;
     panel.innerHTML = `<h2>还没有任务</h2><p>上面写一句，或者说出来。</p>`;
-    list.innerHTML = "";
+    $("#composer-hint").textContent = composerHint();
+    list.replaceChildren();
     return;
   }
   panel.hidden = true;
+  // With tasks on screen the placeholder already says what to do, so the hint
+  // only comes back when the list empties.
+  $("#composer-hint").textContent = "";
 
   const groups = new Map<string, TaskView[]>();
   for (const key of GROUP_ORDER) groups.set(key, []);
@@ -319,18 +370,84 @@ function renderTasks() {
     groups.get(key)?.push(task);
   }
 
-  const parts: string[] = [];
+  // The headings the data asks for, and the rows under each.
+  const sections: Array<[string, TaskView[]]> = [];
   for (const key of GROUP_ORDER) {
     const items = groups.get(key) ?? [];
-    if (items.length === 0) continue;
-    parts.push(`<h2 class="section-title">${GROUP_LABEL[key]} · ${items.length}</h2>`);
-    parts.push(items.map(taskHTML).join(""));
+    if (items.length > 0) sections.push([`${GROUP_LABEL[key]} · ${items.length}`, items]);
   }
-  if (done.length > 0) {
-    parts.push(`<h2 class="section-title">${GROUP_LABEL.done} · ${done.length}</h2>`);
-    parts.push(done.map(taskHTML).join(""));
+  if (done.length > 0) sections.push([`${GROUP_LABEL.done} · ${done.length}`, done]);
+
+  // Every row currently drawn, leaving ones included: the leaving ones have to
+  // survive this render too, or a second render during their animation would
+  // drop them mid-flight.
+  const drawn = rowNodes();
+  const existing = new Map(drawn);
+  // A row already on its way out is not one this render can reuse: adopting it
+  // again would resurrect it mid-animation.
+  for (const [id, row] of existing) {
+    if (row.dataset.leave === "") existing.delete(id);
   }
-  list.innerHTML = parts.join("");
+  const wanted = new Set<string>();
+  const next: ChildNode[] = [];
+
+  for (const [title, items] of sections) {
+    const heading = document.createElement("h2");
+    heading.className = "section-title";
+    heading.textContent = title;
+    next.push(heading);
+
+    for (const task of items) {
+      wanted.add(task.id);
+      let row = existing.get(task.id);
+      if (!row) {
+        row = makeRow(task);
+        // New rows slide in; the CSS reads this attribute.
+        row.dataset.enter = "";
+        row.addEventListener(
+          "animationend",
+          () => delete row!.dataset.enter,
+          { once: true },
+        );
+      } else if (row.dataset.signature !== taskSignature(task)) {
+        // Same row, different content: rewrite it without a re-entry.
+        row.replaceWith((row = makeRow(task)));
+        row.dataset.signature = taskSignature(task);
+      }
+      row.dataset.signature = taskSignature(task);
+      next.push(row);
+    }
+  }
+
+  // Two passes, so that nothing that is still on screen is ever thrown away.
+  //
+  // First the rows the data no longer has: they are marked and left exactly
+  // where they are, and remove themselves when their animation ends. The
+  // deletion is already saved; only the drawing lags behind by a beat.
+  const keep = new Set<Node>(next);
+  for (const node of Array.from(list.children)) {
+    if (keep.has(node)) continue;
+    const el = node as HTMLElement;
+    if (el.dataset.leave !== undefined) continue; // already on its way out
+    el.dataset.leave = "";
+    const drop = () => el.remove();
+    el.addEventListener("animationend", drop, { once: true });
+    // A row whose animation never runs, as with reduced motion, still goes.
+    window.setTimeout(drop, 400);
+  }
+
+  // Then the nodes this render wants, in order. A node already sitting in the
+  // right place is left alone, so rows keep their identity, their focus and
+  // any animation in flight; the departing rows are stepped over rather than
+  // moved.
+  let anchor: Node | null = list.firstChild;
+  for (const node of next) {
+    if (node === anchor) {
+      anchor = anchor.nextSibling;
+      continue;
+    }
+    list.insertBefore(node, anchor);
+  }
 }
 
 async function refreshTasks(initial = false) {

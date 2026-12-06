@@ -297,6 +297,8 @@ MYGO_AUTOMATION=/tmp/togo.sock TOGO_DATA_DIR=/tmp/togo-dev /tmp/togo-e2e
 | `app/internal/wav/` | WAV 封装 + PCM 转换 |
 | `app/src/main.ts` | 前端渲染与交互 |
 | `app/src/recorder.ts` | 录音、解码、重采样 |
+| `app/src/theme.ts` | 从一个种子色生成 MD3 整套配色 |
+| `app/src/style.css` | 全部读 `--mtrl-sys-*`，没有一处写死的颜色 |
 | `app/e2e.go` | `e2e` 构建标签下的自动化入口 |
 
 ### 数据模型
@@ -331,6 +333,22 @@ createdAt / updatedAt / deletedAt
 - **`deepseek-flash` 默认开启思考模式**，解析任务用不上；如果响应偏慢可以在 prompt 里关掉思考。
 
 ---
+
+## 界面
+
+配色、形状、状态层和字号一律走 Material Design 3 的官方 token，由 [md3.io](https://md3.io/) 的 `material` 包提供：
+
+```ts
+import "material/styles/base";       // M3 的 45 个颜色角色、形状、状态层、reset
+import "material/styles/typography"; // 字号阶梯
+import "./style.css";                // 应用自己的规则，放最后
+```
+
+- **颜色**：`app/src/theme.ts` 用 `material/theme/2025` 从种子色 `#14685A` 生成明暗两套角色，`applyScheme` 把它们写成 `--mtrl-sys-color-*`。换主题只改一个种子色。
+- **样式表里没有一个写死的十六进制颜色**，全部 `var(--mtrl-sys-color-*)`。所以深色模式、高对比度、换主题都是免费拿到的。
+- **动画**：`--md-duration-fast` / `--md-duration` / `--md-duration-slow` 三档，配一条缓动族。任务行的进出场由 keyed diff 驱动 —— 列表按 id 复用 DOM 节点，行不会因为一次重渲染闪一下。
+
+> 注意：`material/styles/timepicker` 之类的组件样式没有引入。应用自己的控件（输入框、任务行）是按 M3 的规格手写的，因为窗口是一个桌面外壳，套现成组件反而要跟布局打架。
 
 ## 参考
 

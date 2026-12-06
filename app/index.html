@@ -4,7 +4,6 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>ToGo</title>
-    <link rel="stylesheet" href="./src/style.css" />
   </head>
   <body data-screen="boot">
     <div class="boot" id="boot">ToGo</div>
@@ -49,10 +48,32 @@
     <div class="shell" id="shell">
       <header class="topbar" id="titlebar">
         <span class="brand">ToGo</span>
-        <button type="button" class="sync" id="sync-button" aria-label="同步">
-          <span class="sync__dot" id="sync-dot" data-state="idle" aria-hidden="true"></span>
-          <span id="sync-label">已同步</span>
-        </button>
+        <div class="topbar__end">
+          <button type="button" class="sync" id="sync-button" aria-label="同步">
+            <span class="sync__dot" id="sync-dot" data-state="idle" aria-hidden="true"></span>
+            <span id="sync-label">已同步</span>
+          </button>
+          <div class="account">
+            <button
+              type="button"
+              class="account__btn"
+              id="account-button"
+              aria-haspopup="menu"
+              aria-expanded="false"
+              aria-controls="account-menu"
+            >
+              <span class="avatar" id="account-avatar" aria-hidden="true"></span>
+              <span class="account__email" id="account-email"></span>
+            </button>
+            <div class="menu" id="account-menu" role="menu" hidden>
+              <div class="menu__row">
+                <button type="button" class="menu__item" id="telegram-connect" role="menuitem">连接 Telegram</button>
+                <p class="menu__status" id="telegram-status"></p>
+              </div>
+              <button type="button" class="menu__item" id="logout" role="menuitem">退出登录</button>
+            </div>
+          </div>
+        </div>
       </header>
 
       <div class="column">
@@ -87,8 +108,8 @@
             <p id="transcribe-label">正在处理…</p>
           </div>
 
-          <p class="composer__hint" id="composer-hint"></p>
         </section>
+        <p class="composer__hint" id="composer-hint"></p>
 
         <section class="drafts" id="drafts" hidden aria-live="polite" aria-label="确认任务"></section>
 
@@ -96,26 +117,6 @@
         <div class="list" id="list" role="list" aria-label="任务"></div>
       </div>
 
-      <div class="account">
-        <div class="menu" id="account-menu" role="menu" hidden>
-          <div class="menu__row">
-            <button type="button" class="menu__item" id="telegram-connect" role="menuitem">连接 Telegram</button>
-            <p class="menu__status" id="telegram-status"></p>
-          </div>
-          <button type="button" class="menu__item" id="logout" role="menuitem">退出登录</button>
-        </div>
-        <button
-          type="button"
-          class="account__btn"
-          id="account-button"
-          aria-haspopup="menu"
-          aria-expanded="false"
-          aria-controls="account-menu"
-        >
-          <span class="avatar" id="account-avatar" aria-hidden="true"></span>
-          <span class="account__email" id="account-email"></span>
-        </button>
-      </div>
     </div>
 
     <dialog id="edit" class="dialog" aria-labelledby="edit-title-label">
