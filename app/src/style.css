@@ -7,6 +7,7 @@
 :root {
   /* The desktop shell draws its own bar under the traffic lights. */
   --titlebar-height: var(--mygo-titlebar-height, 64px);
+  --footbar-height: 52px;
 
   /* Motion. One easing family, three speeds: fast for feedback that follows
      the pointer, medium for things that change place, slow for things that
@@ -278,56 +279,72 @@ body[data-screen="home"] .boot { display: none; }
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  flex-wrap: nowrap;
-  gap: 12px;
-  padding-left: var(--mygo-titlebar-inset-left, 16px);
+  gap: 16px;
+  padding-left: var(--mygo-titlebar-inset-left, 80px);
   padding-right: max(12px, var(--mygo-titlebar-inset-right, 12px));
   user-select: none;
 }
 
 .topbar button { --app-region: no-drag; }
 
+.topbar__lead {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+/* The wordmark is chrome, not content: small enough that the list below it
+   reads as the page, tight enough to look set rather than typed. */
 .brand {
-  font-size: 1.25rem;
+  font-size: 0.9375rem;
   font-weight: 600;
   line-height: 1.2;
-  letter-spacing: -0.01em;
+  letter-spacing: 0.01em;
+  color: var(--mtrl-sys-color-on-surface);
   white-space: nowrap;
 }
 
-.topbar__end {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.topbar__count {
+  font-size: 0.8125rem;
+  line-height: 1.2;
+  color: var(--mtrl-sys-color-on-surface-variant);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
+.topbar__count:empty { display: none; }
+
 .sync {
+  margin-left: auto;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  height: 32px;
-  padding: 0 10px;
+  gap: 7px;
+  height: 28px;
+  padding: 0 10px 0 8px;
   border: none;
   border-radius: var(--mtrl-sys-shape-corner-full);
   background: transparent;
   color: var(--mtrl-sys-color-on-surface-variant);
   font-size: 0.75rem;
   font-weight: 500;
+  line-height: 1;
   cursor: pointer;
   white-space: nowrap;
+  transition: background var(--md-duration-fast) var(--md-easing);
 }
 
 .sync:hover { background: color-mix(in srgb, var(--mtrl-sys-color-on-surface) 8%, transparent); }
 
 .sync__dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: var(--mtrl-sys-color-primary);
+  transition: background var(--md-duration) var(--md-easing);
 }
 
-.sync__dot { transition: background var(--md-duration) var(--md-easing); }
 .sync__dot[data-state="syncing"] { animation: pulse 1s var(--md-easing) infinite; }
 .sync__dot[data-state="error"] { background: var(--mtrl-sys-color-error); }
 .sync__dot[data-state="offline"] { background: var(--mtrl-sys-color-tertiary); }
@@ -341,7 +358,7 @@ body[data-screen="home"] .boot { display: none; }
   overscroll-behavior: contain;
   width: min(680px, 100%);
   margin: 0 auto;
-  padding: 12px 20px 40px;
+  padding: 12px 20px 24px;
   scrollbar-gutter: stable;
 }
 
@@ -670,6 +687,20 @@ body[data-screen="home"] .boot { display: none; }
 
 /* ---- Account ---- */
 
+.footbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  height: var(--footbar-height);
+  /* The same gutter as the wordmark above it, so the window's two chrome
+     strips line up rather than each finding its own edge. */
+  padding: 0 max(12px, var(--mygo-titlebar-inset-right, 12px)) 0
+    var(--mygo-titlebar-inset-left, 80px);
+  border-top: 1px solid color-mix(in srgb, var(--mtrl-sys-color-outline-variant) 60%, transparent);
+  background: var(--mtrl-sys-color-surface-container-low);
+  user-select: none;
+}
+
 .account {
   position: relative;
   --app-region: no-drag;
@@ -678,23 +709,23 @@ body[data-screen="home"] .boot { display: none; }
 .account__btn {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  max-width: min(240px, 40vw);
-  height: 32px;
-  padding: 0 10px 0 2px;
-  border: 1px solid var(--mtrl-sys-color-outline-variant);
+  gap: 9px;
+  max-width: min(280px, 60vw);
+  height: 36px;
+  padding: 0 14px 0 0;
+  border: none;
   border-radius: var(--mtrl-sys-shape-corner-full);
   background: transparent;
   color: var(--mtrl-sys-color-on-surface);
   cursor: pointer;
   transition:
     background var(--md-duration-fast) var(--md-easing),
-    border-color var(--md-duration-fast) var(--md-easing);
+    color var(--md-duration-fast) var(--md-easing);
 }
 
 .account__btn:hover,
 .account__btn[aria-expanded="true"] {
-  background: color-mix(in srgb, var(--mtrl-sys-color-on-surface) 8%, transparent);
+  background: color-mix(in srgb, var(--mtrl-sys-color-on-surface) 7%, transparent);
 }
 
 .avatar {
@@ -719,20 +750,20 @@ body[data-screen="home"] .boot { display: none; }
 
 .menu {
   position: absolute;
-  right: 0;
-  top: calc(100% + 6px);
+  left: 0;
+  bottom: calc(100% + 8px);
   min-width: 200px;
   padding: 8px 0;
   border-radius: var(--mtrl-sys-shape-corner-medium);
   background: var(--mtrl-sys-color-surface-container);
   box-shadow: var(--md-elevation-2);
-  transform-origin: top right;
+  transform-origin: bottom left;
   animation: menu-in var(--md-duration) var(--md-easing);
   z-index: 40;
 }
 
 @keyframes menu-in {
-  from { opacity: 0; transform: scale(0.94) translateY(-4px); }
+  from { opacity: 0; transform: scale(0.94) translateY(4px); }
   to { opacity: 1; transform: none; }
 }
 
@@ -845,7 +876,7 @@ body[data-screen="home"] .boot { display: none; }
 .snackbar {
   position: fixed;
   left: 24px;
-  bottom: 24px;
+  bottom: calc(var(--footbar-height) + 16px);
   z-index: 30;
   display: flex;
   align-items: center;
@@ -883,8 +914,7 @@ body[data-screen="home"] .boot { display: none; }
   .composer__form { flex-wrap: wrap; }
   .composer__input { flex: 1 1 calc(100% - 96px); }
   .field-row, .draft__row { grid-template-columns: 1fr; }
-  .account { right: 12px; bottom: 12px; }
-  .snackbar { left: 12px; bottom: 12px; max-width: calc(100vw - 88px); }
+  .snackbar { left: 12px; bottom: calc(var(--footbar-height) + 12px); max-width: calc(100vw - 32px); }
 }
 
 @media (prefers-reduced-motion: reduce) {

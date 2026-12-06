@@ -205,6 +205,21 @@ async function logout() {
 
 // ---- Sync ----
 
+/** The count beside the wordmark: how much is left, said plainly. */
+function renderCount() {
+  const open = state.tasks.filter((task) => task.status !== "done").length;
+  const element = $("#brand-count");
+  if (state.phase === "loading") {
+    element.textContent = "";
+    return;
+  }
+  if (state.tasks.length === 0) {
+    element.textContent = "";
+    return;
+  }
+  element.textContent = open === 0 ? "都做完了" : `${open} 项待办`;
+}
+
 function renderSync() {
   const status = state.syncState || state.auth.status || "idle";
   $("#sync-dot").dataset.state = status;
@@ -337,9 +352,11 @@ function renderTasks() {
     panel.innerHTML = `<p>正在加载任务</p>`;
     list.replaceChildren();
     list.setAttribute("aria-busy", "true");
+    renderCount();
     return;
   }
   list.setAttribute("aria-busy", "false");
+  renderCount();
   if (state.phase === "error") {
     panel.hidden = false;
     panel.innerHTML = `<h2>没有读出来</h2><p>${escapeHTML(state.listError)}</p><button type="button" class="btn btn--filled" id="retry-tasks">重试</button>`;
